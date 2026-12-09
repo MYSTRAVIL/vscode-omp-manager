@@ -5,7 +5,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import { promisify } from "node:util";
-import { marksWindow, matchesFolder, parseRequest, sweep, takeRequest } from "../src/launchRequests";
+import * as vscode from "vscode";
+import { LaunchRequestHandler, marksWindow, matchesFolder, parseRequest, sweep, takeRequest } from "../src/launchRequests";
+import type { TerminalClose, TerminalTracker } from "../src/tracker";
 
 const ID = "5b0c9e1e-7f0a-4d3c-9a43-0d2f6c1b8e77";
 const NOW = 1_794_700_000_000;
@@ -28,10 +30,17 @@ function request(fields: Record<string, unknown> = {}) {
 }
 
 let dir: string;
+let handler: LaunchRequestHandler | undefined;
 beforeEach(() => {
 	dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-launch-"));
 });
-afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+// One hook, in this order: a watcher holds its directory open, and Windows will not delete it meanwhile.
+afterEach(() => {
+	handler?.dispose();
+	handler = undefined;
+	ran.length = logs.length = 0;
+	fs.rmSync(dir, { recursive: true, force: true });
+});
 
 function write(name: string, value: unknown): string {
 	const file = path.join(dir, name);
@@ -130,4 +139,83 @@ test("sweep deletes requests expired over an hour ago with their claims, and kee
 		"recent-request-01.claim",
 		"recent-request-01.json",
 	]);
+});
+
+test("sweep deletes end markers over an hour old and keeps fresh ones, whose terminal may be closing now", () => {
+	const now = Date.now();
+	const old = (file: string) => fs.utimesSync(file, (now - 2 * HOUR) / 1000, (now - 2 * HOUR) / 1000);
+	old(write("0f6d3c2a-6b1e-4c39-9a8e-2d7c5b1e4f00.ended", { v: 1, at: now - 2 * HOUR }));
+	write("9a8e2d7c-5b1e-4f00-0f6d-3c2a6b1e4c39.ended", { v: 1, at: now });
+	sweep(dir, now);
+	assert.deepEqual(fs.readdirSync(dir), ["9a8e2d7c-5b1e-4f00-0f6d-3c2a6b1e4c39.ended"]);
+});
+
+// The handler, driven through start() with a fake tracker whose terminal closes the test fires.
+const KEY = "0f6d3c2a-6b1e-4c39-9a8e-2d7c5b1e4f00";
+const OTHER_KEY = "9a8e2d7c-5b1e-4f00-0f6d-3c2a6b1e4c39";
+const CLOSE_WINDOW = "workbench.action.closeWindow";
+const ran: string[] = [];
+const logs: string[] = [];
+Object.assign(vscode.commands, { executeCommand: async (command: string) => void ran.push(command) });
+
+/**
+ * Starts the handler in a window on APP that finds one launch request: a new-window request made as
+ * the window activated, which marks it, unless `newWindow` is false. Returns the requests directory
+ * and how to close a terminal.
+ */
+async function openWindow(newWindow: boolean) {
+	process.env.PI_CODING_AGENT_DIR = dir;
+	Object.assign(vscode.workspace, { workspaceFolders: [{ uri: { scheme: "file", fsPath: APP } }] });
+	const requests = path.join(dir, "vscode-launch");
+	fs.mkdirSync(requests);
+	const now = Date.now();
+	fs.writeFileSync(path.join(requests, `${ID}.json`), JSON.stringify(request({ newWindow, createdAt: now, expiresAt: now + 60_000 })));
+	const closes = new vscode.EventEmitter<TerminalClose>();
+	const log = (message: string) => void logs.push(message);
+	const tracker = {
+		log: { info: log, warn: log, error: log },
+		launch: () => undefined,
+		onDidCloseTerminal: closes.event,
+	} as unknown as Pick<TerminalTracker, "launch" | "log" | "onDidCloseTerminal">;
+	handler = new LaunchRequestHandler(tracker, { id: "mystravil.omp-manager", packageJSON: { version: "0.0.0" } }, now);
+	await handler.start();
+	assert.equal(logs.filter((l) => l.includes("this window was opened for it")).length, newWindow ? 1 : 0, "marked as asked");
+	const ended = (key: string) => path.join(requests, `${key}.ended`);
+	return {
+		ended,
+		markEnded: (key: string) => fs.writeFileSync(ended(key), JSON.stringify({ v: 1, at: Date.now() })),
+		close: (key: string, last: boolean) => closes.fire({ key, last }),
+	};
+}
+
+test("a marked window closes when the requester ended its last session, and the marker is consumed", async () => {
+	const w = await openWindow(true);
+	w.markEnded(KEY);
+	w.close(KEY, true);
+	assert.deepEqual(ran, [CLOSE_WINDOW]);
+	assert.equal(fs.existsSync(w.ended(KEY)), false);
+});
+
+test("a marked window stays open when its last session was closed in VS Code", async () => {
+	const w = await openWindow(true);
+	w.close(KEY, true);
+	assert.deepEqual(ran, []);
+	assert.ok(logs.some((l) => l.includes("stays open")), logs.join("\n"));
+});
+
+test("a marker on a session that was not the last is consumed, and a later close in VS Code keeps the window", async () => {
+	const w = await openWindow(true);
+	w.markEnded(KEY);
+	w.close(KEY, false);
+	assert.equal(fs.existsSync(w.ended(KEY)), false, "consumed on a close that is not the last");
+	w.close(OTHER_KEY, true);
+	assert.deepEqual(ran, []);
+});
+
+test("a window that was not opened for a request consumes the marker and stays open", async () => {
+	const w = await openWindow(false);
+	w.markEnded(KEY);
+	w.close(KEY, true);
+	assert.equal(fs.existsSync(w.ended(KEY)), false);
+	assert.deepEqual(ran, []);
 });

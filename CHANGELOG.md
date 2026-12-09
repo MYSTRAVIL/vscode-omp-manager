@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.0
+
+- New setting `omp.sessions.hidePrompts`: regular expressions for sessions to leave out of the session list and Resume Session, matched against each session's first prompt. Use it for sessions a script starts with the same prompt each time. Sessions open in a terminal still show. It is empty by default, so the list does not change until you set it.
+- A window opened for a launch request closes only when the requester ended its last omp session, such as a session ended from the phone through omp-remote. Ending or closing that session in VS Code, with `/exit`, Ctrl+C, or the tab's close button, keeps the window open. The requester says it ended a session with an end marker, `vscode-launch/<key>.ended`, which the README section "Launch requests" describes.
+- omp-manager starts in every window when several VS Code windows open at once. Until now one of them could fail to start with "EPERM, Permission denied" on a file in `~/.omp/agent/vscode-terminals`, which left its sidebar empty.
+- On Windows, omp 19.4.2 and later runs an omp you start by hand in a VS Code shell terminal under a launcher process, so the sidebar no longer matched that terminal to its session: no status, no notifications, no restore. The hook now reports the launcher's parent, the shell, and the sidebar matches it. Copy `out/hook/vscode-session-restore.js` into your omp extensions directory again, as the README describes.
+- With omp 19.4.3 and later, answering one tool approval no longer clears a second open approval whose tool call has the same id, so the session keeps showing that it needs input. The hook now runs on omp-session-core 0.1.4.
+
 ## 0.6.1
 
 - A session reports its status as soon as omp starts, also when another omp extension built on omp-session-core loads first. In 0.6.0 such a session showed no status until its first prompt, and VS Code warned that omp had not reported its session.

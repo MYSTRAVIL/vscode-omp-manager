@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import * as vscode from "vscode";
 import { agentDir, normPath } from "./config";
-import type { TerminalTracker } from "./tracker";
+import type { TerminalClose, TerminalTracker } from "./tracker";
 
 // Launch requests let another program on this machine (omp-remote, for one) start omp in the
 // VS Code window that has a project folder open, or in a new window it opened for the purpose.
@@ -15,6 +15,8 @@ const REQUESTS_DIR = "vscode-launch";
 const ID_PATTERN = /^[A-Za-z0-9-]{8,64}$/;
 // Requests that expired this long ago, with their claims, are deleted on activation.
 const STALE_MS = 60 * 60 * 1000;
+// What the requester names `<key>.ended` when it ends the session in the terminal with that key.
+const END_MARKER = ".ended";
 // Windows refuses to replace a file another process has open, which fails the rename with EPERM.
 const RENAME_ATTEMPTS = 10;
 const RENAME_RETRY_MS = 20;
@@ -144,8 +146,8 @@ export function marksWindow(req: LaunchRequest, activatedAt: number): boolean {
 
 /**
  * Deletes requests that expired over an hour ago, with their claims. Files no live request
- * explains (an unreadable request, a claim without a request, a leftover `.tmp`) go once they
- * are that old.
+ * explains (an unreadable request, a claim without a request, a leftover `.tmp`, an end marker
+ * whose terminal closed with its window) go once they are that old.
  */
 export function sweep(dir: string, now = Date.now()): void {
 	let names: string[];
@@ -182,10 +184,26 @@ export function sweep(dir: string, now = Date.now()): void {
 			remove(`${name.slice(0, -".json".length)}.claim`);
 		} else if (name.endsWith(".claim")) {
 			if (!names.includes(`${name.slice(0, -".claim".length)}.json`) && isOld(name)) remove(name);
-		} else if (name.endsWith(".tmp") && isOld(name)) {
+		} else if ((name.endsWith(".tmp") || name.endsWith(END_MARKER)) && isOld(name)) {
 			remove(name);
 		}
 	}
+}
+
+/**
+ * Deletes the end marker `<key>.ended` in `dir`, which the requester writes from inside omp right
+ * before it ends the session in the terminal whose `OMP_VSCODE_TERMINAL` is `key`. True when it
+ * existed: the requester ended that session, not the user in VS Code.
+ */
+export function consumeEndMarker(dir: string, key: string): boolean {
+	const file = path.join(dir, `${key}${END_MARKER}`);
+	if (!fs.existsSync(file)) return false;
+	try {
+		fs.rmSync(file, { force: true });
+	} catch {
+		// Held open by the requester; the sweep deletes it once it is old.
+	}
+	return true;
 }
 
 /**
@@ -270,8 +288,8 @@ export class LaunchRequestHandler implements vscode.Disposable {
 	private openedForRequest = false;
 
 	constructor(
-		private readonly tracker: TerminalTracker,
-		private readonly extension: vscode.Extension<unknown>,
+		private readonly tracker: Pick<TerminalTracker, "launch" | "log" | "onDidCloseTerminal">,
+		private readonly extension: Pick<vscode.Extension<unknown>, "id" | "packageJSON">,
 		/** When this window's extension activated. */
 		private readonly activatedAt: number,
 	) {}
@@ -298,7 +316,7 @@ export class LaunchRequestHandler implements vscode.Disposable {
 			this.tracker.log.warn(`No VS Code launcher found for ${HANDLER_FILE}; launch requests can only reach open windows`);
 		}
 		sweep(dir);
-		this.disposables.push(this.tracker.onDidCloseLast(() => this.closeIfOpenedForRequest()));
+		this.disposables.push(this.tracker.onDidCloseTerminal((close) => this.onTerminalClose(dir, close)));
 		this.watcher = watchRequests(dir, (name) => this.consider(dir, name));
 	}
 
@@ -318,9 +336,20 @@ export class LaunchRequestHandler implements vscode.Disposable {
 		}
 	}
 
-	private closeIfOpenedForRequest(): void {
-		if (!this.openedForRequest || !vscode.workspace.getConfiguration("omp").get<boolean>("closeLaunchedWindow", true)) return;
-		this.tracker.log.info("The last omp session in a window opened for a launch request closed; closing the window");
+	/**
+	 * A marked window closes when the requester ended its last omp session. Ending or closing that
+	 * session in VS Code (`/exit`, Ctrl+C, the tab's close button) leaves no end marker, so the
+	 * window stays open. omp's own exit record cannot tell these apart.
+	 */
+	private onTerminalClose(dir: string, { key, last }: TerminalClose): void {
+		// Every close consumes its marker, in every window, so none outlives its terminal.
+		const ended = consumeEndMarker(dir, key);
+		if (!last || !this.openedForRequest || !vscode.workspace.getConfiguration("omp").get<boolean>("closeLaunchedWindow", true)) return;
+		if (!ended) {
+			this.tracker.log.info("The last omp session in a window opened for a launch request was closed in VS Code; the window stays open");
+			return;
+		}
+		this.tracker.log.info("The requester ended the last omp session in a window opened for a launch request; closing the window");
 		void vscode.commands.executeCommand("workbench.action.closeWindow");
 	}
 

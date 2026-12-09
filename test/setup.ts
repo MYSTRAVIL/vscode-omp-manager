@@ -19,6 +19,8 @@ class EventEmitter<T> {
 const stub = {
 	EventEmitter,
 	workspace: { getConfiguration: () => ({ get: <V>(_key: string, fallback?: V) => fallback }) },
+	// Tests replace executeCommand to record the commands run.
+	commands: { executeCommand: async (_command: string): Promise<unknown> => undefined },
 	// Tests replace showWarningMessage to answer prompts.
 	window: {
 		createOutputChannel: () => ({ info() {}, warn() {}, dispose() {} }),

@@ -11,7 +11,7 @@
 // tool approval or a plan review). This file writes each state the core publishes to
 // `<agentDir>/vscode-terminals/<key>.json`. The key is OMP_VSCODE_TERMINAL when the VS Code
 // extension launched omp. Otherwise it is `pid-<pid>`, and the extension adopts the shell
-// terminal whose pid matches our parent pid.
+// terminal whose pid matches our parent pid, or on Windows our restart launcher's parent.
 
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -63,6 +63,7 @@ function write(state: SessionStateV1 | undefined): void {
 		terminalId: terminal.vscodeTerminal,
 		pid: terminal.pid,
 		ppid: terminal.ppid,
+		launcherPpid: terminal.launcherPpid,
 		sessionFile: target.sessionFile,
 		sessionId: state.sessionId,
 		cwd: state.cwd,

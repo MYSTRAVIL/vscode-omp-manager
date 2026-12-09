@@ -44,6 +44,7 @@ All files live in the omp agent directory (`omp.agentDir`, else `PI_CODING_AGENT
 | `vscode-launch-handler.json` | this extension, in every local window on activation | Says a handler is installed, how to open a new window, and which focus requests it takes |
 | `vscode-launch/<id>.json` | the requester | One launch request |
 | `vscode-launch/<id>.claim` | whoever takes the request | Exclusive lock |
+| `vscode-launch/<key>.ended` | the requester, inside omp | Says the requester ended the session in terminal `<key>` |
 
 The handler file:
 
@@ -86,9 +87,11 @@ A window takes a request when it is valid, has not reached `expiresAt`, has no c
 - environment: `omp.env`, then the request's `env`.
 - location: `omp.terminalLocation`, focused, because VS Code starts no process for an editor terminal until its tab is laid out.
 
-The window leaves the request and the claim in place; the requester deletes them. Activation deletes requests that expired over an hour ago with their claims, and leftover claims and `.tmp` files of that age.
+The window leaves the request and the claim in place; the requester deletes them. Activation deletes requests that expired over an hour ago with their claims, and leftover claims, `.tmp` files and end markers of that age.
 
-When no window claims a request in time, the requester can claim it itself, run the launcher for `cwd`, and write a second request with `newWindow: true` for the new window to claim. That window is marked as opened for a launch request. A window that was already open is never marked, and a reload forgets the mark. When the last omp terminal in a marked window closes, the window closes too, unless `omp.closeLaunchedWindow` is off. VS Code still asks about unsaved files. A session that exits with an error keeps its tab, so the window stays until you close that tab.
+When no window claims a request in time, the requester can claim it itself, run the launcher for `cwd`, and write a second request with `newWindow: true` for the new window to claim. That window is marked as opened for a launch request. A window that was already open is never marked, and a reload forgets the mark.
+
+A marked window closes when the requester ends its last omp session, unless `omp.closeLaunchedWindow` is off. To say so, the requester writes the end marker `vscode-launch/<key>.ended` from inside omp just before it ends the session. `<key>` is the terminal's `OMP_VSCODE_TERMINAL` environment variable. The file's existence is the signal; its content, `{ "v": 1, "at": <ms> }`, is informational. When an omp terminal closes, its window deletes that terminal's marker. Ending or closing a session in VS Code, with `/exit`, Ctrl+C, or the tab's close button, writes no marker, so the window stays open. VS Code still asks about unsaved files. A session that exits with an error keeps its tab, so the window stays until you close that tab.
 
 ## Focus requests
 
@@ -156,7 +159,7 @@ On macOS, use `Cmd` instead of `Ctrl`.
 | `omp.restoreOnStartup` | `always` | Reopen the sessions that were open when VS Code closed: `always`, `ask`, or `never`. |
 | `omp.restoreContinuesTurns` | `false` | Restore with `omp --restore` instead of `--resume`, so a turn that VS Code closing or crashing cut off goes on, with its subagents. Needs omp 18.10.3 or later. |
 | `omp.focusOnStartup` | `true` | Open the OMP sidebar at startup instead of the last active view, such as Explorer. |
-| `omp.closeLaunchedWindow` | `true` | Close a window that was opened for a [launch request](#launch-requests), such as a session started on the phone through omp-remote, when its last omp session ends. Other windows never close. |
+| `omp.closeLaunchedWindow` | `true` | Close a window that was opened for a [launch request](#launch-requests), such as a session started on the phone through omp-remote, when the requester ends its last omp session. Ending a session in VS Code keeps the window open. Other windows never close. |
 
 ### Usage
 
@@ -177,6 +180,7 @@ On macOS, use `Cmd` instead of `Ctrl`.
 | `omp.sessions.scope` | `workspace` | List sessions from the open workspace, or `all`. The workspace includes the same folders in other git worktrees of their repositories, as omp's resume picker does. |
 | `omp.sessions.maxShown` | `300` | Most sessions listed. Open sessions always show. |
 | `omp.sessions.showEmpty` | `false` | List sessions that have no prompt yet. |
+| `omp.sessions.hidePrompts` | `[]` | Regular expressions. Sessions whose first prompt matches one are left out of the list and Resume Session, unless they are open in a terminal. The prompt is matched as the list would show it: on one line, at most 120 characters. Use it for sessions a script starts with the same prompt each time, such as `^RELAY CONTEXT: `. |
 | `omp.sessions.sortBy` | `modified` | Sort newest first by `modified` or `created`. |
 | `omp.sessions.groupBy` | `date` | Group the list by `date`, by `folder`, or not at all (`none`). Open sessions always come first. |
 

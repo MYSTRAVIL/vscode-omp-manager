@@ -32,6 +32,11 @@ interface MapRecord {
 	terminalId?: string;
 	pid?: number;
 	ppid?: number;
+	/**
+	 * On Windows, omp 19.4.2+ runs an interactive omp started from a terminal under a restart
+	 * launcher, so `ppid` is that launcher and this is what started it, for example the shell.
+	 */
+	launcherPpid?: number;
 	sessionFile?: string;
 	sessionId?: string;
 	cwd?: string;
@@ -79,6 +84,13 @@ export interface StateChange {
 	workedMs?: number;
 }
 
+export interface TerminalClose {
+	/** The terminal's `OMP_VSCODE_TERMINAL` value, or `pid-<pid>` for omp started by hand in a shell. */
+	key: string;
+	/** No omp terminal is left in this window. */
+	last: boolean;
+}
+
 export interface LaunchOptions {
 	cwd?: string;
 	sessionFile?: string;
@@ -106,6 +118,19 @@ function pidAlive(pid: number): boolean {
 	} catch (err) {
 		// EPERM: the process exists but belongs to someone else.
 		return (err as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
+/**
+ * Deletes a map record if Windows lets it. A delete fails with EPERM while the file is
+ * delete-pending: windows that start together all delete the same dead record, and one
+ * window's open read handle keeps another window's delete pending.
+ */
+function removeRecord(file: string): void {
+	try {
+		fs.rmSync(file, { force: true });
+	} catch {
+		// Another window is deleting it or a process holds it open; the next activation retries.
 	}
 }
 
@@ -141,9 +166,9 @@ export class TerminalTracker implements vscode.Disposable {
 	readonly onDidChange = this.changed.event;
 	private readonly stateChanged = new vscode.EventEmitter<StateChange>();
 	readonly onDidChangeState = this.stateChanged.event;
-	private readonly closedLast = new vscode.EventEmitter<void>();
-	/** Fires when closing a terminal leaves this window with no omp terminal. A VS Code shutdown does not fire it. */
-	readonly onDidCloseLast = this.closedLast.event;
+	private readonly closed = new vscode.EventEmitter<TerminalClose>();
+	/** Fires for each omp terminal untracked after it closed. A VS Code shutdown does not fire it. */
+	readonly onDidCloseTerminal = this.closed.event;
 
 	/**
 	 * `hookPath`: the bundled omp extension that reports each terminal's session. `index`
@@ -409,16 +434,17 @@ export class TerminalTracker implements vscode.Disposable {
 		}
 		if (typeof rec.pid === "number" && !pidAlive(rec.pid)) {
 			// omp is gone (VS Code closed or it crashed); the saved workspace state already has the session.
-			fs.rmSync(file, { force: true });
+			removeRecord(file);
 			return;
 		}
 		if (typeof rec.sessionFile !== "string") return;
 
 		let entry = this.tracked.find((t) => t.key === key);
 		if (!entry && key.startsWith(ADOPTED_PREFIX)) {
+			// The shell's pid is omp's parent, or the launcher's parent under omp's Windows restart launcher.
 			const terminal = vscode.window.terminals.find((t) => {
 				const pid = this.pids.get(t);
-				return pid !== undefined && (pid === rec.ppid || pid === rec.pid);
+				return pid !== undefined && (pid === rec.ppid || pid === rec.pid || pid === rec.launcherPpid);
 			});
 			if (terminal) entry = this.track(terminal, key, "");
 		}
@@ -465,14 +491,14 @@ export class TerminalTracker implements vscode.Disposable {
 			setTimeout(() => {
 				this.pendingClose.delete(terminal);
 				this.untrack(entry);
-				if (!this.tracked.length) this.closedLast.fire();
+				this.closed.fire({ key: entry.key, last: !this.tracked.length });
 			}, CLOSE_GRACE_MS),
 		);
 	}
 
 	private untrack(entry: Tracked): void {
 		this.tracked = this.tracked.filter((t) => t !== entry);
-		fs.rmSync(path.join(terminalMapDir(), `${entry.key}.json`), { force: true });
+		removeRecord(path.join(terminalMapDir(), `${entry.key}.json`));
 		this.save();
 		this.changed.fire();
 	}
@@ -497,7 +523,7 @@ export class TerminalTracker implements vscode.Disposable {
 		for (const d of this.disposables) d.dispose();
 		this.changed.dispose();
 		this.stateChanged.dispose();
-		this.closedLast.dispose();
+		this.closed.dispose();
 		this.log.dispose();
 	}
 }

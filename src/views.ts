@@ -376,14 +376,30 @@ function folderLabel(folder: vscode.WorkspaceFolder | undefined, rel: string, ro
 /**
  * The sessions to list: started in or under the open workspace folders or the same folders in
  * their repositories' other git worktrees (every session with scope "all" or when no folder is
- * open), empty ones only with showEmpty, newest first by sortBy.
+ * open), empty ones only with showEmpty, ones whose first prompt matches hidePrompts only when
+ * `open` (keyed by normPath) has them, newest first by sortBy.
  */
-export function workspaceSessions(index: SessionIndex): SessionInfo[] {
+export function workspaceSessions(index: SessionIndex, open: ReadonlyMap<string, unknown>): SessionInfo[] {
 	const config = vscode.workspace.getConfiguration("omp");
 	const all = config.get<string>("sessions.scope", "workspace") === "all";
 	const folders = all ? [] : (vscode.workspace.workspaceFolders?.flatMap((f) => worktreeFolders(f.uri.fsPath)) ?? []);
 	const showEmpty = config.get<boolean>("sessions.showEmpty", false);
-	const sessions = index.list().filter((s) => (showEmpty || !s.empty) && (!folders.length || folders.some((f) => isWithin(s.cwd, f))));
+	const hide: RegExp[] = [];
+	for (const pattern of config.get<string[]>("sessions.hidePrompts", [])) {
+		try {
+			hide.push(new RegExp(pattern));
+		} catch {
+			// Not a regular expression: skipped, as the setting's description says.
+		}
+	}
+	const sessions = index
+		.list()
+		.filter(
+			({ prompt, empty, cwd, file }) =>
+				(showEmpty || !empty) &&
+				(!folders.length || folders.some((f) => isWithin(cwd, f))) &&
+				(prompt === undefined || !hide.some((re) => re.test(prompt)) || open.has(normPath(file))),
+		);
 	// The index lists by modified time already.
 	if (config.get<string>("sessions.sortBy", "modified") === "created") sessions.sort((a, b) => b.created - a.created);
 	return sessions;
@@ -482,7 +498,7 @@ export class OmpViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
 		const open = this.tracker.openSessions();
 		const folders = vscode.workspace.workspaceFolders ?? [];
 		const items: SessionItem[] = [];
-		for (const s of workspaceSessions(this.index)) {
+		for (const s of workspaceSessions(this.index, open)) {
 			const live = open.get(normPath(s.file));
 			// Open sessions always show, however old.
 			if (items.length >= max && !live) continue;

@@ -70,11 +70,15 @@ test("writes the first state at session start when another copy of the core publ
 	assert.equal(record()?.sessionId, "sid");
 });
 
-test("keys omp started by hand in a shell terminal by its pid", () => {
-	publish(session({ terminal: { pid: 4242, ppid: 4241 } }));
+test("keys omp started by hand in a shell terminal by its pid, and records its restart launcher's parent", () => {
+	// On Windows omp 19.4.2+ runs under a restart launcher: ppid is the launcher, launcherPpid the shell.
+	const byHand = { pid: 4242, ppid: 4241, launcherPpid: 4240 };
+	publish(session({ terminal: byHand }));
 	const rec = record(path.join(mapDir, "pid-4242.json"));
 	assert.equal(rec?.sessionId, "sid");
 	assert.equal(rec?.terminalId, undefined);
+	assert.equal(rec?.ppid, 4241);
+	assert.equal(rec?.launcherPpid, 4240);
 });
 
 test("ignores sessions without a terminal or a session file", () => {

@@ -12,6 +12,8 @@ export interface SessionInfo {
 	title: string;
 	/** No title and no prompt yet. Lists skip these unless `omp.sessions.showEmpty` is on. */
 	empty: boolean;
+	/** The first prompt on one line, cut like a title; absent when there is none. `omp.sessions.hidePrompts` matches it. */
+	prompt?: string;
 	created: number;
 	modified: number;
 	/**
@@ -68,24 +70,26 @@ export function parseSession(file: string, mtimeMs: number): SessionInfo | null 
 	}
 	if (!header || typeof header.id !== "string" || typeof header.cwd !== "string") return null;
 	if (!title && typeof header.title === "string") title = header.title;
-	if (!title) {
-		// Untitled sessions fall back to the first prompt; sessions without one are empty.
-		const m = FIRST_PROMPT_RE.exec(head);
-		if (m) {
-			try {
-				title = JSON.parse(`"${m[1]}"`);
-			} catch {
-				title = m[1];
-			}
+	// Read even for titled sessions: a rename must not change which ones hidePrompts hides.
+	let prompt = "";
+	const m = FIRST_PROMPT_RE.exec(head);
+	if (m) {
+		try {
+			prompt = oneLine(JSON.parse(`"${m[1]}"`));
+		} catch {
+			prompt = oneLine(m[1]);
 		}
 	}
+	// Untitled sessions fall back to the first prompt; sessions without one are empty.
+	title = title ? oneLine(title) : prompt;
 	const created = typeof header.timestamp === "string" ? Date.parse(header.timestamp) : NaN;
 	return {
 		id: header.id,
 		file,
 		cwd: header.cwd,
-		title: title ? oneLine(title) : EMPTY_TITLE,
+		title: title || EMPTY_TITLE,
 		empty: !title,
+		...(prompt ? { prompt } : {}),
 		created: Number.isFinite(created) ? created : mtimeMs,
 		modified: mtimeMs,
 		...(typeof header.continuationOf === "string" ? { continuationOf: header.continuationOf } : {}),

@@ -124,7 +124,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			// The picker opens at once and shows a busy bar until the first scan finishes.
 			const picked = await vscode.window.showQuickPick<vscode.QuickPickItem & { session: SessionInfo }>(
 				index.ensure().then(() =>
-					workspaceSessions(index).map((s) => ({
+					workspaceSessions(index, tracker.openSessions()).map((s) => ({
 						label: s.title,
 						description: new Date(sortByCreated ? s.created : s.modified).toLocaleString(),
 						detail: s.cwd,

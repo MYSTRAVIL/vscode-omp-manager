@@ -2,7 +2,7 @@
   "name": "omp-manager",
   "displayName": "OMP Session Manager",
   "description": "Oh My Pi sidebar: usage limits, session history, one-click resume, and terminal restore across VS Code restarts.",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "publisher": "mystravil",
   "license": "MIT",
   "repository": {
@@ -307,7 +307,7 @@
           "omp.closeLaunchedWindow": {
             "type": "boolean",
             "default": true,
-            "description": "Close a VS Code window that was opened for a launch request (such as a session started on the phone through omp-remote) when its last omp session ends. Other windows are never closed."
+            "description": "Close a VS Code window that was opened for a launch request (such as a session started on the phone through omp-remote) when the requester ends its last omp session. Ending or closing a session in VS Code keeps the window open. Other windows are never closed."
           }
         }
       },
@@ -403,6 +403,14 @@
             "default": false,
             "description": "List sessions that have no prompt yet."
           },
+          "omp.sessions.hidePrompts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": [],
+            "markdownDescription": "Regular expressions. Sessions whose first prompt matches one are left out of the sidebar and Resume Session, unless they are open in a terminal. The prompt is matched as the list would show it: on one line, at most 120 characters. Entries that are not valid regular expressions are ignored. Example: `^RELAY CONTEXT: ` hides the sessions a script starts with that prompt."
+          },
           "omp.sessions.sortBy": {
             "type": "string",
             "enum": [
@@ -473,11 +481,11 @@
     "watch": "tsc -watch -p .",
     "test": "tsc -p tsconfig.test.json && node --test --require ./out-test/test/setup.js \"out-test/test/*.test.js\"",
     "build:hook": "bun build hook/vscode-session-restore.ts --target bun --format esm --external \"@oh-my-pi/*\" --outfile out/hook/vscode-session-restore.js",
-    "vscode:prepublish": "npm run build:hook",
+    "vscode:prepublish": "npm run compile && npm run build:hook",
     "package": "vsce package --no-dependencies"
   },
   "devDependencies": {
-    "@mystravil/omp-session-core": "0.1.2",
+    "@mystravil/omp-session-core": "0.1.4",
     "@types/node": "^22.0.0",
     "@types/vscode": "^1.90.0",
     "@vscode/vsce": "^3.2.0",

@@ -138,3 +138,54 @@ test("terminalOf finds an open omp terminal by the session id or the omp pid its
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test("adopts the shell terminal whose pid is omp's parent, or its Windows restart launcher's parent", () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-tracker-"));
+	const ctx = { workspaceState: { get: () => [], update: async () => {} } } as unknown as vscode.ExtensionContext;
+	const t = new TerminalTracker(ctx, "hook.ts", index);
+	const inner = t as unknown as { pids: Map<vscode.Terminal, number>; applyMapFile(file: string): void };
+	// Negative pids: no real process, so the records' own (alive) pid matches none of them.
+	const [parent, launcher, other] = [-2, -3, -4].map((pid) => {
+		const shell = { name: String(pid) } as vscode.Terminal;
+		inner.pids.set(shell, pid);
+		return shell;
+	});
+	Object.assign(vscode.window, { terminals: [parent, launcher, other] });
+	try {
+		// What the hook writes for omp started by hand. A record whose pid is not alive counts as stale.
+		const report = (sessionId: string, fields: Record<string, unknown>) => {
+			const file = path.join(dir, `pid-${sessionId}.json`);
+			fs.writeFileSync(file, JSON.stringify({ pid: process.pid, sessionFile: OLD, sessionId, cwd: "C:\\work", state: "idle", ...fields }));
+			inner.applyMapFile(file);
+		};
+		report("by-ppid", { ppid: -2 });
+		report("by-launcher", { ppid: 1, launcherPpid: -3 });
+		report("unmatched", { ppid: 1, launcherPpid: 2 });
+
+		assert.equal(t.terminalOf("by-ppid", 0), parent, "omp started straight from the shell");
+		assert.equal(t.terminalOf("by-launcher", 0), launcher, "omp under its Windows restart launcher");
+		assert.equal(t.terminalOf("unmatched", 0), undefined, "no terminal runs it");
+	} finally {
+		Object.assign(vscode.window, { terminals: undefined });
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a dead record that another window is deleting does not fail activation", (t) => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-tracker-"));
+	const ctx = { workspaceState: { get: () => [], update: async () => {} } } as unknown as vscode.ExtensionContext;
+	const inner = new TerminalTracker(ctx, "hook.ts", index) as unknown as { applyMapFile(file: string): void };
+	const file = path.join(dir, "pid-1.json");
+	try {
+		fs.writeFileSync(file, JSON.stringify({ pid: 2 ** 31 - 1, sessionFile: OLD }));
+		// What Windows answers while a delete by another window is pending.
+		const rmSync = t.mock.method(fs, "rmSync", () => {
+			throw Object.assign(new Error(`EPERM, Permission denied: '${file}'`), { code: "EPERM" });
+		});
+		assert.doesNotThrow(() => inner.applyMapFile(file));
+		assert.equal(rmSync.mock.callCount(), 1, "the dead record was due for deletion");
+	} finally {
+		t.mock.restoreAll();
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
