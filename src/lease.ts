@@ -18,13 +18,18 @@ export function anyHeld(stdout: string, ids: readonly string[]): boolean {
 export function leaseHeld(ids: readonly string[]): Promise<boolean> {
 	if (!ids.length) return Promise.resolve(false);
 	return new Promise((resolve) => {
-		execFile(ompExecutable(), ["session", "lease", "--json", "--", ...ids], { timeout: 10_000, windowsHide: true }, (err, stdout) => {
-			try {
-				if (err) throw err;
-				resolve(anyHeld(stdout, ids));
-			} catch {
-				resolve(false);
-			}
-		});
+		try {
+			execFile(ompExecutable(), ["session", "lease", "--json", "--", ...ids], { timeout: 10_000, windowsHide: true }, (err, stdout) => {
+				try {
+					if (err) throw err;
+					resolve(anyHeld(stdout, ids));
+				} catch {
+					resolve(false);
+				}
+			});
+		} catch {
+			// Some spawn errors throw instead of calling back: Node refuses a .cmd or .bat file with EINVAL.
+			resolve(false);
+		}
 	});
 }

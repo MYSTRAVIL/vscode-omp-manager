@@ -108,6 +108,21 @@ test("leaseHeld answers false when omp cannot run", async () => {
 	}
 });
 
+test("leaseHeld answers false when omp is a .cmd file, which Node refuses to spawn", { skip: process.platform !== "win32" }, async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-lease-"));
+	const { PATH: pathVar, PATHEXT: pathExt } = process.env;
+	fs.writeFileSync(path.join(dir, "omp.cmd"), "@echo {}\r\n");
+	process.env.PATH = dir;
+	process.env.PATHEXT = ".CMD";
+	try {
+		assert.equal(await leaseHeld(["x"]), false);
+	} finally {
+		process.env.PATH = pathVar;
+		process.env.PATHEXT = pathExt;
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("terminalOf finds an open omp terminal by the session id or the omp pid its hook reported", () => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-tracker-"));
 	try {
@@ -187,5 +202,68 @@ test("a dead record that another window is deleting does not fail activation", (
 	} finally {
 		t.mock.restoreAll();
 		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a watcher event without a file name rereads every record, so a burst the watcher lost still reports", () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-tracker-"));
+	try {
+		const ctx = { workspaceState: { get: () => [], update: async () => {} } } as unknown as vscode.ExtensionContext;
+		const t = new TerminalTracker(ctx, "hook.ts", index);
+		const inner = t as unknown as {
+			track(terminal: vscode.Terminal, key: string, cwd: string): unknown;
+			onMapDirEvent(dir: string, name: string | null): void;
+		};
+		const terminal = { name: "a" } as vscode.Terminal;
+		inner.track(terminal, "key-a", "C:\\work");
+		fs.writeFileSync(path.join(dir, "key-a.json"), JSON.stringify({ pid: process.pid, sessionFile: OLD, sessionId: "id-a", cwd: "C:\\work" }));
+		// What fs.watch on Windows delivers once its change buffer overflowed.
+		inner.onMapDirEvent(dir, null);
+		assert.equal(t.terminalOf("id-a", 1), terminal);
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a launch silent past the report timeout is looked up on disk, and only a window that never saw the hook load warns", (t) => {
+	const agent = fs.mkdtempSync(path.join(os.tmpdir(), "omp-agent-"));
+	const dir = path.join(agent, "vscode-terminals");
+	fs.mkdirSync(dir);
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = agent;
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const ctx = { workspaceState: { get: () => [], update: async () => {} } } as unknown as vscode.ExtensionContext;
+	const newWindow = () => {
+		const win = new TerminalTracker(ctx, "hook.ts", index);
+		const inner = win as unknown as { track(terminal: vscode.Terminal, key: string, cwd: string): object; watchForReport(entry: object): void };
+		const launch = (key: string) => {
+			const terminal = { name: key } as vscode.Terminal;
+			inner.watchForReport(inner.track(terminal, key, "C:\\work"));
+			return terminal;
+		};
+		return { win, launch };
+	};
+	const silence = 10 * 60_000;
+	try {
+		const fresh = newWindow();
+		fresh.launch("key-first");
+		t.mock.timers.tick(silence);
+		assert.equal(prompts.length, 1, "no terminal of this window has loaded the hook");
+
+		prompts.length = 0;
+		const { win, launch } = newWindow();
+		const missed = launch("key-missed");
+		// The hook wrote the record, and the watcher event for it was lost.
+		fs.writeFileSync(path.join(dir, "key-missed.json"), JSON.stringify({ pid: process.pid, sessionFile: OLD, sessionId: "id-missed", cwd: "C:\\work" }));
+		t.mock.timers.tick(silence);
+		assert.equal(win.terminalOf("id-missed", 1), missed, "read from disk at the timeout");
+
+		launch("key-stuck");
+		t.mock.timers.tick(silence);
+		assert.equal(prompts.length, 0, "the hook loads in this window, so a stuck omp is no -e problem");
+	} finally {
+		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		fs.rmSync(agent, { recursive: true, force: true });
 	}
 });

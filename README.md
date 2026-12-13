@@ -4,7 +4,7 @@ A VS Code sidebar for [Oh My Pi](https://github.com/can1357/oh-my-pi) (`omp`), t
 
 <img src="media/screenshot.png" alt="The OMP sidebar: usage meters for Claude and Codex, and the session list grouped by Open, Today, and Yesterday" width="340">
 
-- **Usage limits.** Shows the output of `omp usage` per provider, with a countdown and the local reset time. Optional status bar item and a warning when a limit gets close.
+- **Usage limits.** Shows the output of `omp usage` per provider, with a countdown and the local reset time. With two or more accounts of one provider, a pooled meter shows their combined usage and pace. Optional status bar item and a warning when a limit gets close.
 - **Session history.** Lists your omp sessions for the current workspace, or all of them, grouped by date or folder. Groups collapse, and a folder group's `+` starts a new session there. Click a session to resume it in a terminal.
 - **Live status.** Each open session shows whether it is idle, working, or waiting on your answer. Notifies you, in VS Code or through the OS, when a background session finishes or asks a question.
 - **Restore on startup.** Reopens the omp sessions that were open when VS Code closed, in the same tab order. Can ask first.
@@ -170,6 +170,7 @@ On macOS, use `Cmd` instead of `Ctrl`.
 | `omp.usage.providers` | `[]` | Providers to show. Empty shows all. |
 | `omp.usage.resetDisplay` | `both` | Show the reset as a `countdown`, the local `time`, or `both`. |
 | `omp.usage.showPace` | `true` | Mark the even-pace point on each meter and show how far under or over pace usage is. |
+| `omp.usage.accountNames` | `{}` | Your own names for accounts, keyed by the email `omp usage` lists, such as `{ "me@example.com": "work" }`. A named account heads its meters as "Claude work" instead of by its plan. Two unnamed accounts on the same plan go by the part of their email before the @. |
 | `omp.usage.statusBar` | `false` | Show the most-used limit in the status bar. |
 | `omp.usage.notifyOnWarn` | `true` | Notify once per reset window when a limit reaches the warn percent. |
 

@@ -4,7 +4,7 @@ import * as vscode from "vscode";
 import { isWithin, normPath } from "./config";
 import type { SessionIndex, SessionInfo } from "./sessions";
 import type { SessionState, TerminalTracker } from "./tracker";
-import { refreshMinutes, showPace, type UsageService, visibleProviders, warnPercent } from "./usage";
+import { refreshMinutes, showPace, type UsageService, usagePools, visibleProviders, warnPercent } from "./usage";
 import { worktreeFolders } from "./worktrees";
 
 // One webview holds both sections. Separate VS Code views split the sidebar height
@@ -166,47 +166,72 @@ for (const head of document.querySelectorAll(".head")) {
 applyCollapsed();
 
 const usageBody = document.getElementById("usage-body");
-let usage, warnPercent, resetDisplay, showPace;
+let usage, pools, warnPercent, resetDisplay, showPace;
+// Percent of the limit's window gone; null without a window or with pacing off. Matches elapsedPercent in usage.ts.
+function elapsedOf(l, now) {
+	return showPace && l.resetsAt && l.windowMs ? Math.min(Math.max((now - (l.resetsAt - l.windowMs)) / l.windowMs, 0), 1) * 100 : null;
+}
+// A collapsible account or pool heading. A collapsed one still shows its highest usage.
+function heading(key, name, limits) {
+	const collapsed = !!state.providers[key];
+	const top = Math.max(0, ...limits.map(l => l.usedPercent));
+	const html = '<button class="provider' + (collapsed ? " collapsed" : "") + '" data-provider="' + esc(key) + '" aria-expanded="' + !collapsed + '">' + CHEVRON
+		+ '<span class="name">' + esc(name) + '</span>' + (collapsed ? '<span class="count">' + top + '%</span>' : "") + '</button>';
+	return { collapsed, html };
+}
+// One meter. countdown: what the reset countdown says, such as "Resets in".
+function meter(label, used, cls, elapsed, resetsAt, countdown) {
+	const headroom = elapsed === null ? null : Math.round(elapsed - used);
+	const pace = headroom === null ? "" : headroom >= 0
+		? '<span class="pace muted">' + headroom + '% under pace</span>'
+		: '<span class="pace over">' + -headroom + '% over pace</span>';
+	return '<div class="limit"><div class="row"><span>' + esc(label) + '</span><span>' + pace + used + '%</span></div>'
+		+ '<div class="bar"><div class="fill ' + cls + '" style="width:' + used + '%"></div>'
+		+ (elapsed === null ? "" : '<div class="mark" style="left:' + elapsed + '%"></div>') + '</div>'
+		+ (resetsAt ? '<div class="reset muted">'
+			+ (resetDisplay !== "time" ? '<span>' + countdown + ' ' + until(resetsAt) + '</span>' : "")
+			+ (resetDisplay !== "countdown" ? '<span class="at">' + resetAt(resetsAt) + '</span>' : "")
+			+ '</div>' : "")
+		+ '</div>';
+}
 function renderUsage() {
 	if (!usage) { usageBody.innerHTML = '<div class="muted">Loading usage…</div>'; return; }
 	let html = usage.error ? '<div class="error">' + esc(usage.error) + '</div>' : "";
 	if (!usage.providers.length && !usage.error) html += '<div class="muted">No usage data. Log in with omp first.</div>';
-	const now = Date.now();
+	const now = Date.now(), shown = new Set();
 	for (const p of usage.providers) {
-		const collapsed = !!state.providers[p.name];
-		// A collapsed account still shows its highest usage.
-		const top = Math.max(0, ...p.limits.map(l => l.usedPercent));
-		html += '<button class="provider' + (collapsed ? " collapsed" : "") + '" data-provider="' + esc(p.name) + '" aria-expanded="' + !collapsed + '">' + CHEVRON
-			+ '<span class="name">' + esc(p.name) + '</span>' + (collapsed ? '<span class="count">' + top + '%</span>' : "") + '</button>';
-		if (collapsed) continue;
+		// A provider's pool heads its accounts.
+		const pool = pools.find(x => x.id === p.id);
+		if (pool && !shown.has(pool.key)) {
+			shown.add(pool.key);
+			const head = heading(pool.key, pool.name, pool.limits);
+			html += head.html;
+			if (!head.collapsed) for (const l of pool.limits) {
+				// Matches poolHeadroom in usage.ts.
+				const each = l.members.map(m => elapsedOf(m, now));
+				const elapsed = each.includes(null) ? null : each.reduce((a, b) => a + b, 0) / each.length;
+				const label = l.members.length < pool.accounts ? l.label + " (" + l.members.length + " accounts)" : l.label;
+				html += meter(label, l.usedPercent, l.full ? "full" : l.usedPercent >= warnPercent ? "warn" : "", elapsed, l.resetsAt, "Next reset in");
+			}
+		}
+		const head = heading(p.key, p.name, p.limits);
+		html += head.html;
+		if (head.collapsed) continue;
 		for (const l of p.limits) {
 			const cls = l.usedPercent >= 100 || l.status === "exhausted" ? "full" : l.usedPercent >= warnPercent ? "warn" : "";
-			// Matches paceHeadroom in usage.ts.
-			const elapsed = showPace && l.resetsAt && l.windowMs ? Math.min(Math.max((now - (l.resetsAt - l.windowMs)) / l.windowMs, 0), 1) * 100 : null;
-			const headroom = elapsed === null ? null : Math.round(elapsed - l.usedPercent);
-			const pace = headroom === null ? "" : headroom >= 0
-				? '<span class="pace muted">' + headroom + '% under pace</span>'
-				: '<span class="pace over">' + -headroom + '% over pace</span>';
-			html += '<div class="limit"><div class="row"><span>' + esc(l.label) + '</span><span>' + pace + l.usedPercent + '%</span></div>'
-				+ '<div class="bar"><div class="fill ' + cls + '" style="width:' + l.usedPercent + '%"></div>'
-				+ (elapsed === null ? "" : '<div class="mark" style="left:' + elapsed + '%"></div>') + '</div>'
-				+ (l.resetsAt ? '<div class="reset muted">'
-					+ (resetDisplay !== "time" ? '<span>Resets in ' + until(l.resetsAt) + '</span>' : "")
-					+ (resetDisplay !== "countdown" ? '<span class="at">' + resetAt(l.resetsAt) + '</span>' : "")
-					+ '</div>' : "")
-				+ '</div>';
+			html += meter(l.label, l.usedPercent, cls, elapsedOf(l, now), l.resetsAt, "Resets in");
 		}
 	}
 	usageBody.innerHTML = html;
 }
-// Collapsed accounts by name.
+// Collapsed accounts and pools by key: two accounts can share a heading.
 state.providers = state.providers || {};
 usageBody.addEventListener("click", e => {
 	const head = e.target.closest(".provider");
 	if (!head) return;
-	const name = head.dataset.provider;
-	if (state.providers[name]) delete state.providers[name];
-	else state.providers[name] = true;
+	const key = head.dataset.provider;
+	if (state.providers[key]) delete state.providers[key];
+	else state.providers[key] = true;
 	vscode.setState(state);
 	renderUsage();
 });
@@ -341,7 +366,7 @@ list.addEventListener("scroll", () => {
 });
 
 window.addEventListener("message", e => {
-	if (e.data.type === "usage") { ({ snapshot: usage, warnPercent, resetDisplay, showPace } = e.data); renderUsage(); }
+	if (e.data.type === "usage") { ({ snapshot: usage, pools, warnPercent, resetDisplay, showPace } = e.data); renderUsage(); }
 	else if (e.data.type === "sessions") { ({ items, groupBy } = e.data); renderSessions(); }
 });
 setInterval(() => { renderUsage(); renderSessions(); }, 60000);
@@ -470,9 +495,11 @@ export class OmpViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
 	private postUsage(): void {
 		if (!this.view) return;
 		const snapshot = this.usage.current;
+		const providers = snapshot ? visibleProviders(snapshot.providers) : [];
 		void this.view.webview.postMessage({
 			type: "usage",
-			snapshot: snapshot && { ...snapshot, providers: visibleProviders(snapshot.providers) },
+			snapshot: snapshot && { ...snapshot, providers },
+			pools: usagePools(providers),
 			warnPercent: warnPercent(),
 			resetDisplay: vscode.workspace.getConfiguration("omp").get<string>("usage.resetDisplay", "both"),
 			showPace: showPace(),

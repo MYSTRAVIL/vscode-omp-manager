@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.0
+
+- A session opened while the machine is busy no longer stays without status, and VS Code no longer warns that omp has not reported it. Under load, Windows could drop the file change that carries a session's first report; omp-manager now reads every report again when that happens. A new session that was missed this way also was not restored when VS Code restarted.
+- VS Code warns about an omp that has not reported its session after a minute instead of 10 seconds, since a busy machine can take longer than 10 seconds to start omp. The warning, which asks you to check that omp can load the hook with `-e`, no longer shows once another omp in the same window has reported.
+- Two accounts of one provider no longer collapse together in the usage view, and a limit warning for one account no longer hides the warning for the other. Until now the view told accounts apart by their heading and the warning by provider, and two Claude accounts on one plan share both.
+- New setting `omp.usage.accountNames` names your accounts, keyed by the email that `omp usage` lists, such as `{ "me@example.com": "work" }`. A named account heads its meters as "Claude work" instead of by its plan. Two unnamed accounts on the same plan now go by the part of their email before the @ instead of both showing "Claude Max 20x".
+- With two or more accounts of one provider, the usage view heads them with a pool, such as "Claude, 2 accounts": one meter per limit for the accounts together, with the mean of their usage, the pace across their windows, and the next reset of any of them. Each account's own pace swings with how omp spreads work across the accounts; the pool's pace shows whether the accounts together last. The status bar tooltip lists the pool too.
+- When `omp.executable` points to a `.cmd` or `.bat` file, which Node refuses to start, the usage view shows the error and `OMP: Refresh` tries again, and resuming a session from the sidebar opens it. Until now usage stopped refreshing without an error and a resume from the sidebar failed.
+
 ## 0.7.0
 
 - New setting `omp.sessions.hidePrompts`: regular expressions for sessions to leave out of the session list and Resume Session, matched against each session's first prompt. Use it for sessions a script starts with the same prompt each time. Sessions open in a terminal still show. It is empty by default, so the list does not change until you set it.

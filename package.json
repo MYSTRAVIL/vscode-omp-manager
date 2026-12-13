@@ -2,7 +2,7 @@
   "name": "omp-manager",
   "displayName": "OMP Session Manager",
   "description": "Oh My Pi sidebar: usage limits, session history, one-click resume, and terminal restore across VS Code restarts.",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "publisher": "mystravil",
   "license": "MIT",
   "repository": {
@@ -362,6 +362,14 @@
             "type": "boolean",
             "default": true,
             "description": "Mark where each meter would be at an even pace through its window, and show how far under or over that pace usage is."
+          },
+          "omp.usage.accountNames": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "markdownDescription": "Your own names for accounts, keyed by the email that `omp usage` lists for each one, such as `{ \"me@example.com\": \"work\" }`. A named account heads its meters as \"Claude work\" instead of by its plan. Two unnamed accounts on the same plan go by the part of their email before the @."
           },
           "omp.usage.statusBar": {
             "type": "boolean",

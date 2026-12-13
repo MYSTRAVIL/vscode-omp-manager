@@ -1,5 +1,16 @@
 import * as vscode from "vscode";
-import { formatCountdown, paceHeadroom, refreshMinutes, showPace, type UsageLimit, type UsageService, visibleProviders, warnPercent } from "./usage";
+import {
+	formatCountdown,
+	paceHeadroom,
+	poolHeadroom,
+	refreshMinutes,
+	showPace,
+	type UsageLimit,
+	type UsageService,
+	usagePools,
+	visibleProviders,
+	warnPercent,
+} from "./usage";
 
 /**
  * Usage outside the sidebar: a status bar item for the most-used limit, and a warning
@@ -68,12 +79,19 @@ export class UsageMonitor implements vscode.Disposable {
 		const lines: string[] = [];
 		const pace = showPace();
 		const now = Date.now();
+		const paceText = (headroom: number | undefined) =>
+			headroom === undefined ? "" : headroom >= 0 ? `, ${headroom}% under pace` : `, ${-headroom}% over pace`;
+		for (const pool of usagePools(providers)) {
+			for (const l of pool.limits) {
+				const headroom = pace ? poolHeadroom(l, now) : undefined;
+				lines.push(`${pool.name} ${l.label}: ${l.usedPercent}%${paceText(headroom)}${l.resetsAt ? `, next reset ${resetTime(l.resetsAt)}` : ""}`);
+			}
+		}
 		for (const p of providers) {
 			for (const l of p.limits) {
 				if (!worst || l.usedPercent > worst.limit.usedPercent) worst = { name: p.name, limit: l };
 				const headroom = pace ? paceHeadroom(l, now) : undefined;
-				const paceText = headroom === undefined ? "" : headroom >= 0 ? `, ${headroom}% under pace` : `, ${-headroom}% over pace`;
-				lines.push(`${p.name} ${l.label}: ${l.usedPercent}%${paceText}${l.resetsAt ? `, resets ${resetTime(l.resetsAt)}` : ""}`);
+				lines.push(`${p.name} ${l.label}: ${l.usedPercent}%${paceText(headroom)}${l.resetsAt ? `, resets ${resetTime(l.resetsAt)}` : ""}`);
 			}
 		}
 		if (snapshot.error) lines.push(`Last refresh failed: ${snapshot.error}`);
@@ -103,13 +121,13 @@ export class UsageMonitor implements vscode.Disposable {
 		if (!snapshot || !vscode.workspace.getConfiguration("omp.usage").get<boolean>("notifyOnWarn", true)) return;
 		const threshold = warnPercent();
 		const now = Date.now();
-		// Provider id + label -> reset time of the window already warned about; null when omp gave none.
+		// Account key + label -> reset time of the window already warned about; null when omp gave none.
 		const warned = { ...this.state.get<Record<string, number | null>>(UsageMonitor.WARNED_KEY, {}) };
 		let changed = false;
 		for (const p of visibleProviders(snapshot.providers)) {
 			for (const l of p.limits) {
 				if (l.usedPercent < threshold) continue;
-				const key = `${p.id}\n${l.label}`;
+				const key = `${p.key}\n${l.label}`;
 				const until = warned[key];
 				if (until === null || (until !== undefined && now < until)) continue;
 				warned[key] = l.resetsAt ?? null;

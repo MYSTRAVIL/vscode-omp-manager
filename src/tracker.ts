@@ -17,9 +17,9 @@ const CLOSE_GRACE_MS = 1500;
 // Restore waits this long for each terminal's process before opening the next. A focused
 // editor terminal spawns within a few hundred ms; one that does not should not hold up the rest.
 const SPAWN_WAIT_MS = 2000;
-// omp reports its session a second or two after it starts. Silence past this means
-// the hook did not load, and restore cannot follow the terminal.
-const REPORT_TIMEOUT_MS = 10_000;
+// omp reports its session a second or two after it starts, but an overloaded machine has
+// taken over 15 seconds. Silence past this means the hook did not load or omp is stuck.
+const REPORT_TIMEOUT_MS = 60_000;
 // Map files written for omp started by hand in a shell terminal, not by this extension.
 const ADOPTED_PREFIX = "pid-";
 
@@ -155,6 +155,8 @@ export class TerminalTracker implements vscode.Disposable {
 	readonly log = vscode.window.createOutputChannel("OMP", { log: true });
 	private restoring = false;
 	private warnedUnreported = false;
+	/** A terminal this window launched with the hook has reported, so this omp loads it. */
+	private hookLoaded = false;
 	/**
 	 * Saved sessions awaiting an answer to the "ask" restore prompt. save() keeps them in
 	 * the saved list, so neither a pending nor a dismissed prompt forgets them.
@@ -190,9 +192,7 @@ export class TerminalTracker implements vscode.Disposable {
 			vscode.window.onDidCloseTerminal((t) => this.onClose(t)),
 		);
 		try {
-			this.watcher = fs.watch(dir, (_event, name) => {
-				if (name && String(name).endsWith(".json")) this.applyMapFile(path.join(dir, String(name)));
-			});
+			this.watcher = fs.watch(dir, (_event, name) => this.onMapDirEvent(dir, name));
 			this.watcher.on("error", () => this.watcher?.close());
 		} catch {
 			// Without a watcher, session switches inside a terminal go unnoticed until the next event.
@@ -204,9 +204,7 @@ export class TerminalTracker implements vscode.Disposable {
 			const key = envKey(terminal);
 			if (key) this.track(terminal, key, "");
 		}
-		for (const name of fs.readdirSync(dir)) {
-			if (name.endsWith(".json")) this.applyMapFile(path.join(dir, name));
-		}
+		this.applyMapDir(dir);
 
 		const saved = this.ctx.workspaceState.get<SavedSession[]>(STATE_KEY) ?? [];
 		const open = this.openSessions();
@@ -389,14 +387,25 @@ export class TerminalTracker implements vscode.Disposable {
 			this.reportTimers.delete(timer);
 			const alive = this.tracked.includes(entry) && entry.terminal.exitStatus === undefined;
 			if (!alive || entry.reported) return;
+			const id = entry.key.slice(0, 8);
+			// The record can be on disk with its watcher event lost.
+			this.applyMapFile(path.join(terminalMapDir(), `${entry.key}.json`));
+			if (entry.reported) {
+				this.log.warn(`[${id}] found the record of omp without its watcher event`);
+				return;
+			}
 			entry.stalled = true;
 			this.changed.fire();
-			this.log.warn(`[${entry.key.slice(0, 8)}] omp has not reported ${this.since(entry)}; check that it can load ${this.hookPath} with -e`);
+			if (this.hookLoaded) {
+				this.log.warn(`[${id}] omp has not reported ${this.since(entry)}; other terminals load the hook, so this omp is slow or stuck`);
+				return;
+			}
+			this.log.warn(`[${id}] omp has not reported ${this.since(entry)}; check that it can load ${this.hookPath} with -e`);
 			if (this.warnedUnreported) return;
 			this.warnedUnreported = true;
 			void vscode.window
 				.showWarningMessage(
-					"omp has not reported its session, so this terminal will not be restored and shows no status. " +
+					"omp has not reported its session within a minute, so this terminal shows no status and a session started in it will not be restored. " +
 						`Check that this omp version can load extensions with -e (${this.hookPath}).`,
 					"Show Log",
 				)
@@ -418,6 +427,21 @@ export class TerminalTracker implements vscode.Disposable {
 	private async notePid(terminal: vscode.Terminal): Promise<void> {
 		const pid = await terminal.processId;
 		if (pid !== undefined) this.pids.set(terminal, pid);
+	}
+
+	/**
+	 * `name` is null when the change buffer overflowed and lost the file names. On Windows a burst
+	 * of writes while the extension host is busy does that, so every record is read again.
+	 */
+	private onMapDirEvent(dir: string, name: string | Buffer | null): void {
+		if (name === null) this.applyMapDir(dir);
+		else if (String(name).endsWith(".json")) this.applyMapFile(path.join(dir, String(name)));
+	}
+
+	private applyMapDir(dir: string): void {
+		for (const name of fs.readdirSync(dir)) {
+			if (name.endsWith(".json")) this.applyMapFile(path.join(dir, name));
+		}
 	}
 
 	private applyMapFile(file: string): void {
@@ -452,6 +476,7 @@ export class TerminalTracker implements vscode.Disposable {
 		if (!entry.reported && entry.launchedAt !== undefined) this.log.info(`[${key.slice(0, 8)}] omp reported (${rec.state ?? "idle"}) ${this.since(entry)}`);
 		entry.reported = true;
 		entry.stalled = false;
+		if (!key.startsWith(ADOPTED_PREFIX)) this.hookLoaded = true;
 		entry.sessionId = typeof rec.sessionId === "string" && rec.sessionId ? rec.sessionId : undefined;
 		entry.pid = typeof rec.pid === "number" ? rec.pid : undefined;
 		const cwd = typeof rec.cwd === "string" ? rec.cwd : entry.cwd;
