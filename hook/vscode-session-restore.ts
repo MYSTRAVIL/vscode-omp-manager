@@ -6,9 +6,10 @@
 // bundle also reports for omp started by hand in a VS Code shell terminal; loading it
 // twice writes the same record twice, which is harmless.
 //
-// omp-session-core follows the session (start, /new, /resume, /fork, /clear, branches, and
-// omp moving it to a new file) and what it does (busy, idle, waiting on an `ask` answer, a
-// tool approval or a plan review). This file writes each state the core publishes to
+// omp-session-core follows the session (start, /new, /resume, /fork, /clear, branches, omp
+// moving it to a new file, and `/move` or `omp mv` moving it to another directory) and what
+// it does (busy, idle, waiting on an `ask` answer, a tool approval or a plan review). This
+// file writes each state the core publishes to
 // `<agentDir>/vscode-terminals/<key>.json`. The key is OMP_VSCODE_TERMINAL when the VS Code
 // extension launched omp. Otherwise it is `pid-<pid>`, and the extension adopts the shell
 // terminal whose pid matches our parent pid, or on Windows our restart launcher's parent.

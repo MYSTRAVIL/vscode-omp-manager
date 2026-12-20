@@ -2,11 +2,12 @@ import * as path from "node:path";
 import * as vscode from "vscode";
 import { normPath } from "./config";
 import { FocusRequestHandler } from "./focusRequests";
+import type { Renderer } from "./hosts";
 import { LaunchRequestHandler } from "./launchRequests";
 import { leaseHeld } from "./lease";
 import { SessionIndex, type SessionInfo } from "./sessions";
 import { systemNotify } from "./systemNotify";
-import { type StateChange, TerminalTracker } from "./tracker";
+import { SessionTracker, type StateChange } from "./tracker";
 import { UsageService } from "./usage";
 import { UsageMonitor } from "./usageMonitor";
 import { OmpViewProvider, workspaceSessions } from "./views";
@@ -25,9 +26,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 	const activatedAt = Date.now();
 	const index = new SessionIndex();
 	const usage = new UsageService();
-	const tracker = new TerminalTracker(context, context.asAbsolutePath("out/hook/vscode-session-restore.js"), index);
+	const tracker = new SessionTracker(context, context.asAbsolutePath("out/hook/vscode-session-restore.js"), index);
 
-	const newSession = async () => {
+	/** `renderer`: draw it this way whatever `omp.renderer` says. */
+	const newSession = async (renderer?: Renderer) => {
 		const config = vscode.workspace.getConfiguration("omp");
 		const mode = config.get<string>("newSessionCwd", "workspaceRoot");
 		const folders = vscode.workspace.workspaceFolders ?? [];
@@ -38,32 +40,30 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				defaultUri: folders[0]?.uri,
 				openLabel: "Start omp here",
 			});
-			if (picked?.[0]) await tracker.open({ cwd: picked[0].fsPath });
+			if (picked?.[0]) await tracker.open({ cwd: picked[0].fsPath, renderer });
 			return;
 		}
 		const doc = vscode.window.activeTextEditor?.document;
 		if (mode === "activeFileFolder" && doc?.uri.scheme === "file") {
-			await tracker.open({ cwd: path.dirname(doc.uri.fsPath) });
+			await tracker.open({ cwd: path.dirname(doc.uri.fsPath), renderer });
 			return;
 		}
 		if (folders.length <= 1) {
-			await tracker.open({ cwd: folders[0]?.uri.fsPath });
+			await tracker.open({ cwd: folders[0]?.uri.fsPath, renderer });
 			return;
 		}
 		const picked = await vscode.window.showWorkspaceFolderPick({ placeHolder: "Start omp in which folder?" });
-		if (picked) await tracker.open({ cwd: picked.uri.fsPath });
+		if (picked) await tracker.open({ cwd: picked.uri.fsPath, renderer });
 	};
 
-	const openIn = (location: "editor" | "panel") => (arg: SessionContext | undefined) => {
+	const openIn = (location: "editor" | "panel", renderer?: Renderer) => (arg: SessionContext | undefined) => {
 		const file = sessionFileOf(arg);
-		if (file) return tracker.open({ sessionFile: file, cwd: index.find(file)?.cwd, location });
+		if (file) return tracker.open({ sessionFile: file, cwd: index.find(file)?.cwd, location, renderer });
 	};
 
-	// A session that stops working in a terminal you are not looking at gets a notification.
-	// `activeTerminal` outlives focus moving to a file, so a terminal tab must also be showing.
-	// A panel terminal has no tab and counts as not looked at. A question also notifies from
-	// idle: omp ends the turn before it opens a plan review.
-	const notify = ({ sessionFile, terminal, previous, state, workedMs }: StateChange) => {
+	// A session that stops working where you are not looking gets a notification. A question
+	// also notifies from idle: omp ends the turn before it opens a plan review.
+	const notify = ({ sessionFile, host, previous, state, workedMs }: StateChange) => {
 		if (previous === undefined || state === "working" || (state === "idle" && previous !== "working")) return;
 		const config = vscode.workspace.getConfiguration("omp");
 		if (state === "waiting" ? !config.get<boolean>("notify.onInput", true) : !config.get<boolean>("notify.onFinish", true)) return;
@@ -71,14 +71,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		const minMs = Math.max(0, config.get<number>("notify.minWorkSeconds", 10)) * 1000;
 		if (state === "idle" && workedMs !== undefined && workedMs < minMs) return;
 		const focused = vscode.window.state.focused;
-		const terminalTabShown = vscode.window.tabGroups.all.some((g) => g.activeTab?.input instanceof vscode.TabInputTerminal);
-		if (focused && vscode.window.activeTerminal === terminal && terminalTabShown) return;
+		if (focused && host.isInView()) return;
 
 		const title = index.find(sessionFile)?.title ?? "omp session";
 		const text = state === "waiting" ? `"${title}" needs input` : `"${title}" finished`;
 		const showInVsCode = () =>
 			void vscode.window.showInformationMessage(text, "Show").then((choice) => {
-				if (choice) terminal.show();
+				if (choice) host.show();
 			});
 		const style = config.get<string>("notify.style", "vscode");
 		// A system notification is for when VS Code is in the background; a focused window gets its own.
@@ -92,12 +91,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		});
 	};
 
-	// Cycles through waiting sessions in tab order, starting after the active terminal.
+	// Cycles through waiting sessions in open order, starting after the active one. A Tern tab
+	// that is the active editor counts before the active terminal, which stays set while files have focus.
 	const focusNextWaiting = () => {
 		const open = [...tracker.openSessions().values()];
-		const active = open.findIndex((s) => s.terminal === vscode.window.activeTerminal);
+		const tern = open.findIndex((s) => s.host.renderer === "tern" && s.host.isActive());
+		const active = tern >= 0 ? tern : open.findIndex((s) => s.host.isActive());
 		const next = open.find((s, i) => i > active && s.state === "waiting") ?? open.find((s) => s.state === "waiting");
-		if (next) next.terminal.show();
+		if (next) next.host.show();
 		else void vscode.window.showInformationMessage("No omp session needs input.");
 	};
 
@@ -112,9 +113,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		tracker.onDidChangeState(notify),
 		vscode.commands.registerCommand("omp.focusNextWaiting", focusNextWaiting),
 		vscode.window.registerWebviewViewProvider("omp.main", view),
-		vscode.commands.registerCommand("omp.newSession", newSession),
+		vscode.commands.registerCommand("omp.newSession", () => newSession()),
 		// The same command with the colored π icon, for the editor tab bar.
-		vscode.commands.registerCommand("omp.newSessionFromEditorTitle", newSession),
+		vscode.commands.registerCommand("omp.newSessionFromEditorTitle", () => newSession()),
+		vscode.commands.registerCommand("omp.newSessionInTern", () => newSession("tern")),
+		vscode.commands.registerCommand("omp.newSessionInTerminal", () => newSession("terminal")),
 		vscode.commands.registerCommand("omp.refresh", () => {
 			view.refreshSessions(true);
 			return usage.refresh();
@@ -137,6 +140,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		}),
 		vscode.commands.registerCommand("omp.session.openInEditor", openIn("editor")),
 		vscode.commands.registerCommand("omp.session.openInPanel", openIn("panel")),
+		vscode.commands.registerCommand("omp.session.openInTern", openIn("editor", "tern")),
+		vscode.commands.registerCommand("omp.session.openInTerminal", openIn("editor", "terminal")),
 		vscode.commands.registerCommand("omp.session.copyId", (arg?: SessionContext) => {
 			if (typeof arg?.id === "string") return vscode.env.clipboard.writeText(arg.id);
 		}),
@@ -152,7 +157,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			const file = sessionFileOf(arg);
 			if (!file) return;
 			if (tracker.openSessions().has(normPath(file))) {
-				void vscode.window.showWarningMessage("Close this session's terminal before deleting it.");
+				void vscode.window.showWarningMessage("Close this session's terminal or Tern tab before deleting it.");
 				return;
 			}
 			const info = index.find(file);

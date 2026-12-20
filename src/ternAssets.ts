@@ -1,0 +1,154 @@
+import * as crypto from "node:crypto";
+import * as fs from "node:fs";
+import type { IncomingMessage } from "node:http";
+import * as https from "node:https";
+import * as path from "node:path";
+import { pipeline } from "node:stream/promises";
+
+// Tern's web renderer is a 108 MB WebAssembly module, too big for the extension package. It is
+// downloaded on first use from Tern's release server into the extension's global storage and
+// checked against the hashes below, so the webview only ever runs the build pinned here.
+
+/** The Tern web build Tern sessions run. Newer versions on build.stencil.so lack the wasm (checked 2026-12-20). */
+export const TERN_VERSION = "0.9.60";
+const BASE_URL = `https://build.stencil.so/web/tern/${TERN_VERSION}/`;
+
+export interface TernAsset {
+	name: string;
+	size: number;
+	sha256: string;
+}
+
+export const TERN_ASSETS: readonly TernAsset[] = [
+	{ name: "stencil_tern_web.js", size: 127_624, sha256: "ab0afc5d0f5d39828742ba45057cce4c729cc648cd6bac388ba75f8c24751e9c" },
+	{ name: "stencil_tern_web_bg.wasm", size: 108_204_156, sha256: "6c03117183bd2019091b7ce9bc901c2315ed36d4db6d555917b3812032b4504c" },
+];
+
+export type AssetState = "ok" | "missing" | "corrupt";
+
+async function sha256(file: string): Promise<string> {
+	const hash = crypto.createHash("sha256");
+	await pipeline(fs.createReadStream(file), hash);
+	return hash.digest("hex");
+}
+
+/** Whether `file` is `asset`: the size first, so a partial download costs no hashing. */
+export async function checkAsset(file: string, asset: TernAsset): Promise<AssetState> {
+	let size: number;
+	try {
+		size = fs.statSync(file).size;
+	} catch {
+		return "missing";
+	}
+	if (size !== asset.size) return "corrupt";
+	return (await sha256(file)) === asset.sha256 ? "ok" : "corrupt";
+}
+
+/** GET `url`, following redirects. VS Code routes `https` through the user's proxy settings. */
+function get(url: string, signal: AbortSignal, redirects = 5): Promise<IncomingMessage> {
+	// Not Promise.withResolvers: VS Code 1.90's extension host runs Node 20.
+	return new Promise((resolve, reject) => {
+		const req = https.get(url, { signal }, (res) => {
+			const status = res.statusCode ?? 0;
+			if (status >= 300 && status < 400 && res.headers.location && redirects > 0) {
+				res.resume();
+				resolve(get(new URL(res.headers.location, url).toString(), signal, redirects - 1));
+				return;
+			}
+			if (status !== 200) {
+				res.resume();
+				reject(new Error(`${url} answered HTTP ${status}`));
+				return;
+			}
+			resolve(res);
+		});
+		req.on("error", reject);
+	});
+}
+
+/**
+ * Downloads `asset` into `dir`, hashing as it goes; the file appears only once it matches. Each
+ * download writes a file of its own, since windows that start together download at the same time.
+ */
+async function download(dir: string, asset: TernAsset, signal: AbortSignal, onBytes: (n: number) => void): Promise<void> {
+	const target = path.join(dir, asset.name);
+	const part = `${target}.${process.pid}-${crypto.randomUUID()}${PART}`;
+	const res = await get(BASE_URL + asset.name, signal);
+	const hash = crypto.createHash("sha256");
+	res.on("data", (chunk: Buffer) => {
+		hash.update(chunk);
+		onBytes(chunk.length);
+	});
+	try {
+		await pipeline(res, fs.createWriteStream(part), { signal });
+		const got = hash.digest("hex");
+		if (got !== asset.sha256) throw new Error(`${asset.name} from ${BASE_URL} does not match the pinned SHA-256 (got ${got})`);
+		try {
+			fs.renameSync(part, target);
+		} catch {
+			// Another window put its copy in place first, and a webview may hold it open.
+		}
+	} finally {
+		fs.rmSync(part, { force: true });
+	}
+	if ((await checkAsset(target, asset)) !== "ok") throw new Error(`${asset.name} did not arrive whole`);
+}
+
+const PART = ".part";
+// A download older than this was cut off (VS Code closed during it).
+const STALE_PART_MS = 60 * 60 * 1000;
+
+/** Whether version `a` (`x.y.z`) is older than `b`; false for names that are no version. */
+export function olderVersion(a: string, b: string): boolean {
+	const parse = (v: string) => (/^\d+(\.\d+)*$/.test(v) ? v.split(".").map(Number) : undefined);
+	const pa = parse(a);
+	const pb = parse(b);
+	if (!pa || !pb) return false;
+	for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+		const d = (pa[i] ?? 0) - (pb[i] ?? 0);
+		if (d) return d < 0;
+	}
+	return false;
+}
+
+export interface EnsureOptions {
+	signal: AbortSignal;
+	/** Reports download progress as a fraction of all bytes still to fetch, when anything needs fetching. */
+	onProgress?: (done: number, total: number) => void;
+}
+
+/**
+ * The folder holding the pinned Tern assets under `root` (the extension's global storage), after
+ * downloading any that are missing or do not match. Removes the folders of older versions, which a
+ * window still running an older omp-manager would download again.
+ */
+export async function ensureTernAssets(root: string, { signal, onProgress }: EnsureOptions): Promise<string> {
+	const dir = path.join(root, "tern", TERN_VERSION);
+	fs.mkdirSync(dir, { recursive: true });
+	for (const name of fs.readdirSync(dir)) {
+		if (!name.endsWith(PART)) continue;
+		const file = path.join(dir, name);
+		try {
+			if (Date.now() - fs.statSync(file).mtimeMs > STALE_PART_MS) fs.rmSync(file, { force: true });
+		} catch {
+			// Gone already, or another window is writing it.
+		}
+	}
+	const needed: TernAsset[] = [];
+	for (const asset of TERN_ASSETS) if ((await checkAsset(path.join(dir, asset.name), asset)) !== "ok") needed.push(asset);
+	if (needed.length) {
+		const total = needed.reduce((n, a) => n + a.size, 0);
+		let done = 0;
+		onProgress?.(0, total);
+		for (const asset of needed) {
+			await download(dir, asset, signal, (n) => {
+				done += n;
+				onProgress?.(done, total);
+			});
+		}
+	}
+	for (const name of fs.readdirSync(path.join(root, "tern"))) {
+		if (olderVersion(name, TERN_VERSION)) fs.rmSync(path.join(root, "tern", name), { recursive: true, force: true });
+	}
+	return dir;
+}

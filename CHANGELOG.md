@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.0
+
+- New, experimental: Tern sessions. Set `omp.renderer` to `tern`, or run **OMP: New Session in Tern**, and omp opens in an editor tab drawn by [Tern](https://github.com/stencil-hq/tern)'s renderer instead of a VS Code terminal, with omp's native interface: Mermaid diagrams, math, diffs, images and live pages. Status, notifications, restore, launch and focus requests work as for terminal sessions, and each restored session comes back the way it was open. The first Tern session downloads Tern's renderer, about 108 MB, and checks it against hashes pinned in the extension. It needs WebGPU; where there is none, the tab offers to reopen the session in a VS Code terminal. The README section "Tern sessions" lists what else differs, such as which keys go to VS Code (`omp.tern.vscodeKeys`). Terminal sessions stay the default and work as before.
+- The session context menu has **Open in Tern** and, with `omp.renderer` set to `tern`, **Open in Terminal**. **OMP: New Session in Terminal** starts one session in a terminal whatever `omp.renderer` says.
+- A running session that `/move` or `omp mv` (omp 19.5 and later) moves to another directory keeps its status in the sidebar, is restored at its new place, and no longer asks to "Open a fork" of itself when you click it. Until now the hook kept reporting the session's old file and folder. The hook now runs on omp-session-core 0.1.5. If you copied `out/hook/vscode-session-restore.js` into your omp extensions directory, copy it again.
+- A session that `/move` or `omp mv` (omp 19.5 and later) moved to another project is restored again when VS Code starts. Until now restore looked for it only at its old path, which no longer exists, and dropped it. omp keeps the session's file name in a move, so the restore now finds it there.
+
 ## 0.8.0
 
 - A session opened while the machine is busy no longer stays without status, and VS Code no longer warns that omp has not reported it. Under load, Windows could drop the file change that carries a session's first report; omp-manager now reads every report again when that happens. A new session that was missed this way also was not restored when VS Code restarted.

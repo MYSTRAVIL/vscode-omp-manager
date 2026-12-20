@@ -5,12 +5,13 @@ A VS Code sidebar for [Oh My Pi](https://github.com/can1357/oh-my-pi) (`omp`), t
 <img src="media/screenshot.png" alt="The OMP sidebar: usage meters for Claude and Codex, and the session list grouped by Open, Today, and Yesterday" width="340">
 
 - **Usage limits.** Shows the output of `omp usage` per provider, with a countdown and the local reset time. With two or more accounts of one provider, a pooled meter shows their combined usage and pace. Optional status bar item and a warning when a limit gets close.
-- **Session history.** Lists your omp sessions for the current workspace, or all of them, grouped by date or folder. Groups collapse, and a folder group's `+` starts a new session there. Click a session to resume it in a terminal.
+- **Session history.** Lists your omp sessions for the current workspace, or all of them, grouped by date or folder. Groups collapse, and a folder group's `+` starts a new session there. Click a session to resume it.
+- **Tern sessions (experimental).** Opt in, and omp draws its native interface in an editor tab with [Tern](https://github.com/stencil-hq/tern)'s renderer: Mermaid diagrams, math, diffs and live pages instead of terminal text. See [Tern sessions](#tern-sessions-experimental).
 - **Live status.** Each open session shows whether it is idle, working, or waiting on your answer. Notifies you, in VS Code or through the OS, when a background session finishes or asks a question.
 - **Restore on startup.** Reopens the omp sessions that were open when VS Code closed, in the same tab order. Can ask first.
-- **Context menu.** Open in editor or panel, copy the session id or file path, reveal the session file, delete a closed session.
+- **Context menu.** Open in editor, panel, Tern or terminal, copy the session id or file path, reveal the session file, delete a closed session.
 - **Launch requests.** Another program on the same machine, such as [omp-remote](https://github.com/MYSTRAVIL/omp-remote), can start omp in the window that has the project open, or in a new window.
-- **Focus requests.** Another program on the same machine, such as a dashboard of your sessions, can bring a session's terminal to the front: the window that runs it shows the terminal and raises itself.
+- **Focus requests.** Another program on the same machine, such as a dashboard of your sessions, can bring a session to the front: the window that runs it shows the session's tab and raises itself.
 
 ## Requirements
 
@@ -32,6 +33,21 @@ To get status and restore for omp started by hand in a VS Code shell terminal, c
 Tab titles come from omp itself. Set `terminal.integrated.tabs.title` to include `${sequence}` to see them; the default shows only `omp`.
 
 The `OMP` output channel logs each launch with timings: terminal created, process started, and omp's first report. Check it when a session is slow to open.
+
+## Tern sessions (experimental)
+
+Set `omp.renderer` to `tern`, or run **OMP: New Session in Tern** for one session, and omp opens in an editor tab drawn by Tern's renderer instead of a VS Code terminal. omp then shows its native interface: Mermaid diagrams, math, diffs, images and live pages. The sidebar, status, notifications, restore, launch and focus requests work as for terminal sessions. **OMP: New Session in Terminal** and the session context menu's **Open in Terminal** open one session the other way.
+
+- **First use downloads Tern's renderer**, about 108 MB, from Tern's release server into VS Code's storage for this extension. omp-manager checks the files against hashes pinned in the extension, so it only runs the Tern build it was tested with.
+- **It needs WebGPU.** Without a graphics adapter, for example over a remote desktop or with GPU acceleration turned off, the tab says so and offers to reopen the session in a VS Code terminal.
+- **Each tab costs memory:** about 340 MB for the first and 100 MB or more for each further one, plus GPU memory.
+- **Editor area only.** Tern sessions ignore `omp.terminalLocation`; **Open in Panel** always opens a terminal.
+- **Closing the tab ends its omp**, without asking. Reloading the window ends it too, and restore opens it again with `--resume`, as for a terminal.
+- **Keys go to omp**, including `Ctrl+P`, `Ctrl+C` and `Ctrl+W`. The keys in `omp.tern.vscodeKeys` go to VS Code instead: by default the Command Palette, tab switching, the side bar views and this extension's `Ctrl+Alt+O` keys. `Ctrl+V` pastes text; with a picture on the clipboard, omp attaches the picture. `Ctrl+Shift+C` copies the selection.
+- Links to web pages open in your browser, and links to files open in the editor.
+- Scripts that Tern's built-in fonts lack, such as Chinese, Japanese and Korean, load from Noto fonts on GitHub the first time they appear.
+
+VS Code runs omp for a Tern session itself, with its own pseudoterminal from VS Code's install. On Windows, Tern needs the pseudoconsole that VS Code ships, which keeps Tern's protocol intact.
 
 ## Launch requests
 
@@ -153,7 +169,9 @@ On macOS, use `Cmd` instead of `Ctrl`.
 | `omp.extraArgs` | `[]` | Extra arguments for every omp the extension launches, for example `["--model", "sonnet"]`. |
 | `omp.env` | `{}` | Extra environment variables for every omp the extension launches. |
 | `omp.newSessionCwd` | `workspaceRoot` | Where New Session starts: `workspaceRoot`, `activeFileFolder`, or `ask`. |
-| `omp.terminalLocation` | `editor` | Open sessions in the `editor` area or the `panel`. VS Code starts an editor terminal only once its tab is laid out, so it can appear a moment later than a panel one. |
+| `omp.renderer` | `terminal` | How sessions show: in a VS Code `terminal`, or in an editor tab drawn by Tern (`tern`, experimental). See [Tern sessions](#tern-sessions-experimental). |
+| `omp.terminalLocation` | `editor` | Open terminal sessions in the `editor` area or the `panel`. VS Code starts an editor terminal only once its tab is laid out, so it can appear a moment later than a panel one. Tern sessions always open in the editor area. |
+| `omp.tern.vscodeKeys` | Command Palette, tab switching, side bar views, `Ctrl+Alt+O` keys | Keys that go to VS Code instead of omp in a Tern session, in keybinding spelling such as `ctrl+shift+p`. A two-part entry such as `ctrl+k ctrl+s` sends the next key to VS Code too. |
 | `omp.terminalIcon` | `sparkle` | Codicon id for omp terminal tabs. |
 | `omp.terminalColor` | empty | Theme color id for omp terminal tabs, for example `terminal.ansiMagenta`. |
 | `omp.restoreOnStartup` | `always` | Reopen the sessions that were open when VS Code closed: `always`, `ask`, or `never`. |
@@ -181,7 +199,7 @@ On macOS, use `Cmd` instead of `Ctrl`.
 | `omp.sessions.scope` | `workspace` | List sessions from the open workspace, or `all`. The workspace includes the same folders in other git worktrees of their repositories, as omp's resume picker does. |
 | `omp.sessions.maxShown` | `300` | Most sessions listed. Open sessions always show. |
 | `omp.sessions.showEmpty` | `false` | List sessions that have no prompt yet. |
-| `omp.sessions.hidePrompts` | `[]` | Regular expressions. Sessions whose first prompt matches one are left out of the list and Resume Session, unless they are open in a terminal. The prompt is matched as the list would show it: on one line, at most 120 characters. Use it for sessions a script starts with the same prompt each time, such as `^RELAY CONTEXT: `. |
+| `omp.sessions.hidePrompts` | `[]` | Regular expressions. Sessions whose first prompt matches one are left out of the list and Resume Session, unless they are open. The prompt is matched as the list would show it: on one line, at most 120 characters. Use it for sessions a script starts with the same prompt each time, such as `^RELAY CONTEXT: `. |
 | `omp.sessions.sortBy` | `modified` | Sort newest first by `modified` or `created`. |
 | `omp.sessions.groupBy` | `date` | Group the list by `date`, by `folder`, or not at all (`none`). Open sessions always come first. |
 

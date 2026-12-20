@@ -2,7 +2,7 @@
   "name": "omp-manager",
   "displayName": "OMP Session Manager",
   "description": "Oh My Pi sidebar: usage limits, session history, one-click resume, and terminal restore across VS Code restarts.",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "publisher": "mystravil",
   "license": "MIT",
   "repository": {
@@ -69,6 +69,16 @@
         "icon": "media/omp-new-session.svg"
       },
       {
+        "command": "omp.newSessionInTern",
+        "title": "New Session in Tern (Experimental)",
+        "category": "OMP"
+      },
+      {
+        "command": "omp.newSessionInTerminal",
+        "title": "New Session in Terminal",
+        "category": "OMP"
+      },
+      {
         "command": "omp.resumeSession",
         "title": "Resume Session...",
         "category": "OMP"
@@ -87,6 +97,16 @@
       {
         "command": "omp.session.openInPanel",
         "title": "Open in Panel",
+        "category": "OMP"
+      },
+      {
+        "command": "omp.session.openInTern",
+        "title": "Open in Tern",
+        "category": "OMP"
+      },
+      {
+        "command": "omp.session.openInTerminal",
+        "title": "Open in Terminal",
         "category": "OMP"
       },
       {
@@ -163,6 +183,16 @@
           "group": "1_open@2"
         },
         {
+          "command": "omp.session.openInTern",
+          "when": "webviewId == 'omp.main' && webviewSection == 'session' && config.omp.renderer != 'tern'",
+          "group": "1_open@3"
+        },
+        {
+          "command": "omp.session.openInTerminal",
+          "when": "webviewId == 'omp.main' && webviewSection == 'session' && config.omp.renderer == 'tern'",
+          "group": "1_open@3"
+        },
+        {
           "command": "omp.session.copyId",
           "when": "webviewId == 'omp.main' && webviewSection == 'session'",
           "group": "2_copy@1"
@@ -194,6 +224,14 @@
         },
         {
           "command": "omp.session.openInPanel",
+          "when": "false"
+        },
+        {
+          "command": "omp.session.openInTern",
+          "when": "false"
+        },
+        {
+          "command": "omp.session.openInTerminal",
           "when": "false"
         },
         {
@@ -260,6 +298,19 @@
             "default": "workspaceRoot",
             "description": "Where New Session starts omp."
           },
+          "omp.renderer": {
+            "type": "string",
+            "enum": [
+              "terminal",
+              "tern"
+            ],
+            "enumDescriptions": [
+              "A VS Code terminal.",
+              "Experimental. Tern's renderer in an editor tab: omp draws its native interface, with Mermaid diagrams, math, diffs and live pages."
+            ],
+            "default": "terminal",
+            "markdownDescription": "How omp sessions show. `tern` downloads Tern's renderer (about 108 MB) on first use, needs WebGPU, and opens sessions in the editor area only: **Open in Panel** still uses a terminal. Closing a Tern tab ends its omp, and reloading the window restarts it with `--resume`, like a restored terminal."
+          },
           "omp.terminalLocation": {
             "type": "string",
             "enum": [
@@ -267,7 +318,35 @@
               "panel"
             ],
             "default": "editor",
-            "markdownDescription": "Where omp sessions open. VS Code starts an `editor` terminal only once its tab is laid out, so it can appear a moment later than a `panel` one, and restored sessions open one after another."
+            "markdownDescription": "Where omp sessions in terminals open. Tern sessions always open in the editor area. VS Code starts an `editor` terminal only once its tab is laid out, so it can appear a moment later than a `panel` one, and restored sessions open one after another."
+          },
+          "omp.tern.vscodeKeys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": [
+              "ctrl+shift+p",
+              "f1",
+              "ctrl+tab",
+              "ctrl+shift+tab",
+              "ctrl+pageup",
+              "ctrl+pagedown",
+              "ctrl+shift+e",
+              "ctrl+shift+f",
+              "ctrl+shift+g",
+              "ctrl+shift+x",
+              "ctrl+f4",
+              "ctrl+\\",
+              "ctrl+1",
+              "ctrl+2",
+              "ctrl+3",
+              "f11",
+              "ctrl+alt+o n",
+              "ctrl+alt+o r",
+              "ctrl+alt+o w"
+            ],
+            "markdownDescription": "Keys that go to VS Code instead of omp while a Tern session has focus, in keybinding spelling such as `ctrl+shift+p` or `f1`. A two-part entry such as `ctrl+k ctrl+s` sends the next key to VS Code too. Every other key goes to omp, including `ctrl+p`, `ctrl+c` and `ctrl+w`. On macOS write `cmd` for ⌘."
           },
           "omp.terminalIcon": {
             "type": "string",
@@ -493,7 +572,7 @@
     "package": "vsce package --no-dependencies"
   },
   "devDependencies": {
-    "@mystravil/omp-session-core": "0.1.4",
+    "@mystravil/omp-session-core": "0.1.5",
     "@types/node": "^22.0.0",
     "@types/vscode": "^1.90.0",
     "@vscode/vsce": "^3.2.0",

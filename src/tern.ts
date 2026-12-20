@@ -1,0 +1,410 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import * as vscode from "vscode";
+import type { SessionHost } from "./hosts";
+import type { Pty, PtyOptions } from "./pty";
+import { checkAsset, ensureTernAssets, TERN_ASSETS, TERN_VERSION } from "./ternAssets";
+import { parseChords } from "./ternKeys";
+
+// A Tern session: omp runs on a pseudoterminal this extension owns, and a webview panel draws it
+// with Tern's renderer (WebAssembly and WebGPU). omp sees `TERM_PROGRAM=tern` and answers with its
+// native interface over the Tern Surface Protocol. Bytes go both ways through postMessage.
+
+export const TERN_VIEW_TYPE = "omp.tern";
+// Batches pty output for this long before posting it, so a burst is one message.
+const OUTPUT_BATCH_MS = 4;
+// How long close() waits for omp to exit after its pseudoterminal closed.
+const EXIT_WAIT_MS = 5000;
+
+/** Environment that makes omp draw for Tern, added over the session's own. */
+export const TERN_ENV: Readonly<Record<string, string>> = { TERM_PROGRAM: "tern", TERM_PROGRAM_VERSION: TERN_VERSION, COLORTERM: "truecolor" };
+
+/**
+ * The window titles (OSC 0 and 2) in `text`, and the tail to prepend to the next chunk when a
+ * title sequence is cut off at the end.
+ */
+export function parseTitles(text: string): { titles: string[]; rest: string } {
+	const titles: string[] = [];
+	const re = /\x1b\][02];([^\x07\x1b]*)(?:\x07|\x1b\\)/g;
+	for (let m = re.exec(text); m; m = re.exec(text)) titles.push(m[1]);
+	const open = text.lastIndexOf("\x1b]");
+	const rest = open >= 0 && !/\x07|\x1b\\/.test(text.slice(open)) && text.length - open < 1024 ? text.slice(open) : "";
+	return { titles, rest };
+}
+
+/** `file` with a `:line` or `:line:column` suffix taken off, as tools print locations. */
+export function splitLocation(target: string): { file: string; line?: number; column?: number } {
+	const m = /^(.*?)(?::(\d+))?(?::(\d+))?$/.exec(target);
+	if (!m || !m[2]) return { file: target };
+	return { file: m[1], line: Number(m[2]), column: m[3] ? Number(m[3]) : undefined };
+}
+
+function themeKind(): "dark" | "light" {
+	const kind = vscode.window.activeColorTheme.kind;
+	return kind === vscode.ColorThemeKind.Light || kind === vscode.ColorThemeKind.HighContrastLight ? "light" : "dark";
+}
+
+let assets: Promise<string> | undefined;
+
+/** The folder with the pinned Tern assets, downloading them once per window when needed. */
+function ternAssets(storage: vscode.Uri): Promise<string> {
+	assets ??= (async () => {
+		const root = storage.fsPath;
+		const dir = path.join(root, "tern", TERN_VERSION);
+		const ready = await Promise.all(TERN_ASSETS.map((a) => checkAsset(path.join(dir, a.name), a)));
+		if (ready.every((s) => s === "ok")) return dir;
+		return vscode.window.withProgress(
+			{ location: vscode.ProgressLocation.Notification, title: `Downloading Tern's renderer ${TERN_VERSION}`, cancellable: true },
+			async (progress, token) => {
+				const abort = new AbortController();
+				token.onCancellationRequested(() => abort.abort());
+				let reported = 0;
+				return ensureTernAssets(root, {
+					signal: abort.signal,
+					onProgress: (done, total) => {
+						const pct = Math.floor((done / total) * 100);
+						if (pct > reported) {
+							progress.report({ increment: pct - reported, message: `${Math.round(done / 1e6)} of ${Math.round(total / 1e6)} MB` });
+							reported = pct;
+						}
+					},
+				});
+			},
+		);
+	})();
+	// A failed or cancelled download is tried again by the next Tern session.
+	assets.catch(() => (assets = undefined));
+	return assets;
+}
+
+export interface TernLaunch {
+	/** The omp executable, its arguments, working folder and full environment. */
+	file: string;
+	args: string[];
+	cwd?: string;
+	env: Record<string, string>;
+	preserveFocus?: boolean;
+	/** Short id for log lines. */
+	label: string;
+	/** The tab's title until omp sets one. */
+	title?: string;
+}
+
+/** A session drawn by Tern's renderer in an editor tab. */
+export class TernHost implements SessionHost, vscode.Disposable {
+	readonly renderer = "tern";
+	readonly processId: Promise<number | undefined>;
+	private resolvePid!: (pid: number | undefined) => void;
+	private readonly panel: vscode.WebviewPanel;
+	private proc: Pty | undefined;
+	/** Settles when omp has exited. */
+	private exited: Promise<void> | undefined;
+	private procExited = false;
+	/** The panel is gone; VS Code throws on most of its members now. */
+	private disposed = false;
+	/** Tern could not draw the session; the panel says so and offers a terminal. */
+	private failed = false;
+	private ready = false;
+	private outbox = "";
+	private outTimer: NodeJS.Timeout | undefined;
+	private titleRest = "";
+	private readonly decoder = new TextDecoder();
+	private readonly encoder = new TextEncoder();
+	private readonly disposables: vscode.Disposable[] = [];
+	private readonly closed = new vscode.EventEmitter<void>();
+	/**
+	 * Fires when the tab closes. An omp that exits with an error leaves the tab open with its last
+	 * output, so the session stays open and restores, as a VS Code terminal does.
+	 */
+	readonly onDidClose = this.closed.event;
+	private readonly reopen = new vscode.EventEmitter<void>();
+	/** The user asked to open this session in a VS Code terminal instead (Tern could not draw it). */
+	readonly onDidRequestTerminal = this.reopen.event;
+	private readonly failure = new vscode.EventEmitter<void>();
+	/** Tern cannot draw the session; the tab says why and offers a terminal. */
+	readonly onDidFail = this.failure.event;
+
+	constructor(
+		private readonly ctx: vscode.ExtensionContext,
+		private readonly pty: { spawn(file: string, args: string[], options: PtyOptions): Pty },
+		private readonly launch: TernLaunch,
+		private readonly log: vscode.LogOutputChannel,
+	) {
+		// Not Promise.withResolvers: VS Code 1.90's extension host runs Node 20.
+		this.processId = new Promise((resolve) => (this.resolvePid = resolve));
+		const media = vscode.Uri.joinPath(ctx.extensionUri, "media");
+		// A file: URI, like the asset URIs start() hands out: global storage can have another scheme
+		// (vscode-userdata), and a root of another scheme serves nothing (HTTP 401).
+		const assetDir = vscode.Uri.file(path.join(ctx.globalStorageUri.fsPath, "tern", TERN_VERSION));
+		this.panel = vscode.window.createWebviewPanel(
+			TERN_VIEW_TYPE,
+			launch.title || "omp",
+			{ viewColumn: vscode.ViewColumn.Active, preserveFocus: launch.preserveFocus },
+			{ enableScripts: true, retainContextWhenHidden: true, enableFindWidget: false, localResourceRoots: [media, assetDir] },
+		);
+		this.panel.iconPath = vscode.Uri.joinPath(media, "omp-new-session.svg");
+		this.panel.webview.html = this.html(media);
+		this.disposables.push(
+			this.panel.webview.onDidReceiveMessage((m) => this.onMessage(m)),
+			this.panel.onDidDispose(() => this.onPanelDisposed()),
+			this.panel.onDidChangeViewState(() => {
+				if (this.panel.active) this.post({ type: "focus" });
+			}),
+			vscode.window.onDidChangeActiveColorTheme(() => this.post({ type: "theme", theme: themeKind() })),
+			vscode.workspace.onDidChangeConfiguration((e) => {
+				if (e.affectsConfiguration("omp.tern.vscodeKeys")) this.post({ type: "keys", chords: this.chords() });
+			}),
+		);
+	}
+
+	private html(media: vscode.Uri): string {
+		const webview = this.panel.webview;
+		const script = webview.asWebviewUri(vscode.Uri.joinPath(media, "tern.js"));
+		const csp = webview.cspSource;
+		// Tern fetches pinned Noto faces from GitHub for scripts its built-in fonts lack (CJK and others).
+		return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src ${csp} 'wasm-unsafe-eval'; connect-src ${csp} https://raw.githubusercontent.com; style-src ${csp} 'unsafe-inline'; img-src ${csp} data: blob:; font-src ${csp} data:;">
+<style>
+html { scrollbar-color: auto; }
+html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: var(--vscode-editor-background); }
+#stage { position: fixed; inset: 0; }
+canvas { display: block; width: 100%; height: 100%; outline: none; }
+#status { position: fixed; inset: 0; display: none; place-content: center; justify-items: center; gap: 12px; padding: 24px; text-align: center;
+	font-family: var(--vscode-font-family); font-size: var(--vscode-font-size); color: var(--vscode-descriptionForeground); white-space: pre-line; }
+#status.shown { display: grid; }
+#status.error { color: var(--vscode-foreground); background: var(--vscode-editor-background); }
+#status .message { max-width: 60ch; }
+#status button { display: none; font: inherit; padding: 4px 12px; border: 1px solid var(--vscode-button-border, transparent); border-radius: 2px;
+	color: var(--vscode-button-foreground); background: var(--vscode-button-background); cursor: pointer; }
+#status button:hover { background: var(--vscode-button-hoverBackground); }
+#status button:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px; }
+#status.offer button { display: inline-block; }
+#status.banner { inset: auto 0 0 0; display: block; padding: 6px 12px; text-align: start; color: var(--vscode-foreground);
+	background: var(--vscode-editorWidget-background); border-top: 1px solid var(--vscode-editorWidget-border, transparent); }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="tern" tabindex="0"></canvas></div>
+<div id="status" role="status"><div class="message"></div><button type="button">Reopen in VS Code Terminal</button></div>
+<script type="module" src="${script}"></script>
+</body>
+</html>`;
+	}
+
+	private post(message: unknown): void {
+		if (this.ready) void this.panel.webview.postMessage(message);
+	}
+
+	private chords() {
+		const { chords, invalid } = parseChords(vscode.workspace.getConfiguration("omp").get<unknown[]>("tern.vscodeKeys", []));
+		if (invalid.length) this.log.warn(`omp.tern.vscodeKeys: ignoring ${invalid.map((k) => JSON.stringify(k)).join(", ")}, which name no key`);
+		return chords;
+	}
+
+	private onMessage(m: { type?: string; [key: string]: unknown }): void {
+		switch (m.type) {
+			case "ready":
+				this.ready = true;
+				void this.start();
+				break;
+			case "resize":
+				this.resize(Number(m.cols), Number(m.rows));
+				break;
+			case "input":
+				if (m.data instanceof Uint8Array && this.proc && !this.procExited) this.proc.write(this.decoder.decode(m.data, { stream: true }));
+				break;
+			case "openUrl":
+				if (typeof m.url === "string") void this.openLink(m.url);
+				break;
+			case "failed":
+				// omp has not started, or runs unseen until the user reopens it elsewhere or closes the tab.
+				this.log.error(`[${this.launch.label}] Tern could not draw this session: ${String(m.message)}`);
+				// The assets may have gone since this window checked them (another window removed an old version).
+				assets = undefined;
+				this.fail();
+				break;
+			case "reopen":
+				this.reopen.fire();
+				break;
+			case "log":
+				this.log.info(`[${this.launch.label}] ${String(m.text)}`);
+				break;
+		}
+	}
+
+	private async start(): Promise<void> {
+		let dir: string;
+		try {
+			dir = await ternAssets(this.ctx.globalStorageUri);
+		} catch (err) {
+			const reason = err instanceof Error && err.name === "AbortError" ? "The download was cancelled." : String(err instanceof Error ? err.message : err);
+			this.log.error(`[${this.launch.label}] Tern's renderer is not available: ${reason}`);
+			this.fail();
+			this.post({ type: "failed", message: `Tern's renderer could not be downloaded.\n${reason}` });
+			return;
+		}
+		const webview = this.panel.webview;
+		const [glue, wasm] = TERN_ASSETS.map((a) => webview.asWebviewUri(vscode.Uri.file(path.join(dir, a.name))).toString());
+		this.post({ type: "start", glue, wasm, theme: themeKind(), chords: this.chords() });
+	}
+
+	private fail(): void {
+		this.failed = true;
+		this.resolvePid(undefined);
+		this.failure.fire();
+	}
+
+	/** Starts omp at the grid size Tern reports first, and resizes it after. */
+	private resize(cols: number, rows: number): void {
+		if (!(cols > 0 && rows > 0)) return;
+		if (this.proc) {
+			if (!this.procExited) this.proc.resize(cols, rows);
+			return;
+		}
+		if (this.disposed) return;
+		const { file, args, cwd, env, label } = this.launch;
+		let proc: Pty;
+		try {
+			// Without a folder, the home folder, as a VS Code terminal does; node-pty would take VS Code's install folder.
+			const where = cwd && fs.existsSync(cwd) ? cwd : os.homedir();
+			proc = this.pty.spawn(file, args, { name: "xterm-256color", cols, rows, cwd: where, env, useConptyDll: true });
+		} catch (err) {
+			this.log.error(`[${label}] could not start ${file}: ${err}`);
+			this.fail();
+			this.post({ type: "exited", message: `omp could not start: ${err instanceof Error ? err.message : String(err)}` });
+			return;
+		}
+		this.proc = proc;
+		// On Windows the pid reads 0 until the pseudoconsole connected.
+		const notePid = () => {
+			if (proc.pid) this.resolvePid(proc.pid);
+		};
+		notePid();
+		this.disposables.push(
+			proc.onData((data) => {
+				notePid();
+				this.output(data);
+			}),
+		);
+		// Kept past the panel: node-pty reports the exit after the kill a closed tab sends.
+		this.exited = new Promise((resolve) => {
+			const exit = proc.onExit(({ exitCode }) => {
+				exit.dispose();
+				this.procExited = true;
+				this.resolvePid(undefined);
+				this.flush();
+				this.log.info(`[${label}] omp exited with code ${exitCode}`);
+				resolve();
+				this.onExit(exitCode);
+			});
+		});
+	}
+
+	private output(data: string): void {
+		const { titles, rest } = parseTitles(this.titleRest + data);
+		this.titleRest = rest;
+		const title = titles.at(-1);
+		if (title !== undefined) this.panel.title = title.trim() || "omp";
+		this.outbox += data;
+		this.outTimer ??= setTimeout(() => this.flush(), OUTPUT_BATCH_MS);
+	}
+
+	private flush(): void {
+		clearTimeout(this.outTimer);
+		this.outTimer = undefined;
+		if (!this.outbox) return;
+		const data = this.encoder.encode(this.outbox);
+		this.outbox = "";
+		this.post({ type: "output", data });
+	}
+
+	private onExit(exitCode: number): void {
+		if (this.disposed) return;
+		// A clean exit (`/exit`, Ctrl+D) closes the tab, as a VS Code terminal does; a failure stays readable.
+		if (exitCode === 0 && !this.failed) {
+			this.panel.dispose();
+			return;
+		}
+		if (!this.failed) this.post({ type: "exited", message: `omp exited with code ${exitCode}.` });
+	}
+
+	private onPanelDisposed(): void {
+		this.disposed = true;
+		this.ready = false;
+		if (this.proc && !this.procExited) this.proc.kill();
+		this.resolvePid(undefined);
+		this.closed.fire();
+		for (const d of this.disposables) d.dispose();
+		this.closed.dispose();
+		this.reopen.dispose();
+		this.failure.dispose();
+	}
+
+	/** http(s) and mail links open outside; file paths, with a `:line:column` when given, open in the editor. */
+	private async openLink(url: string): Promise<void> {
+		try {
+			if (/^(https?|mailto):/i.test(url)) {
+				await vscode.env.openExternal(vscode.Uri.parse(url));
+				return;
+			}
+			let uri: vscode.Uri;
+			let line: number | undefined;
+			let column: number | undefined;
+			if (/^file:/i.test(url)) {
+				uri = vscode.Uri.parse(url);
+				const m = /^L?(\d+)(?:[:,C](\d+))?$/i.exec(uri.fragment);
+				if (m) [line, column] = [Number(m[1]), m[2] ? Number(m[2]) : undefined];
+				uri = uri.with({ fragment: "" });
+			} else {
+				const loc = splitLocation(url);
+				const file = path.isAbsolute(loc.file) ? loc.file : this.launch.cwd ? path.resolve(this.launch.cwd, loc.file) : undefined;
+				if (!file || !fs.existsSync(file)) {
+					this.log.info(`[${this.launch.label}] not opening ${url}: no such file`);
+					return;
+				}
+				uri = vscode.Uri.file(file);
+				({ line, column } = loc);
+			}
+			if (fs.existsSync(uri.fsPath) && fs.statSync(uri.fsPath).isDirectory()) {
+				await vscode.commands.executeCommand("revealInExplorer", uri);
+				return;
+			}
+			const at = line ? new vscode.Position(line - 1, Math.max(0, (column ?? 1) - 1)) : undefined;
+			await vscode.commands.executeCommand("vscode.open", uri, at ? { selection: new vscode.Range(at, at) } : undefined);
+		} catch (err) {
+			this.log.warn(`[${this.launch.label}] could not open ${url}: ${err}`);
+		}
+	}
+
+	/** omp was started; false while Tern loads and when it could not draw the session. */
+	get started(): boolean {
+		return this.proc !== undefined;
+	}
+
+	show(preserveFocus?: boolean): void {
+		if (!this.disposed) this.panel.reveal(this.panel.viewColumn, preserveFocus);
+	}
+
+	isInView(): boolean {
+		return !this.disposed && this.panel.visible;
+	}
+
+	isActive(): boolean {
+		return !this.disposed && this.panel.active;
+	}
+
+	/** Closes the tab and ends omp; resolves once omp has exited. */
+	async close(): Promise<void> {
+		const exited = this.exited;
+		this.panel.dispose();
+		if (exited) await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, EXIT_WAIT_MS))]);
+	}
+
+	dispose(): void {
+		this.panel.dispose();
+	}
+}

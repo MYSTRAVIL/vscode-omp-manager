@@ -44,6 +44,35 @@ export function ompExecutable(): string {
 	return configured;
 }
 
+// What VS Code strips from the environment of the processes it starts for the user
+// (`sanitizeProcessEnvironment` in its main process bundle). The extension host runs with
+// variables that make a launched Code.exe run as plain Node (`ELECTRON_RUN_AS_NODE`) or take this
+// window's state for its own.
+const HOST_ENV = [/^ELECTRON_.+$/, /^VSCODE_(?!(PORTABLE|SHELL_LOGIN|ENV_REPLACE|ENV_APPEND|ENV_PREPEND)).+$/, /^SNAP(|_.*)$/, /^GDK_PIXBUF_.+$/];
+
+/** `env` without the variables that belong to the extension host. */
+export function launcherEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	return Object.fromEntries(Object.entries(env).filter(([key]) => !HOST_ENV.some((pattern) => pattern.test(key))));
+}
+
+/**
+ * `layers` over `base`, later layers winning. On Windows names match whatever their case and keep
+ * the first spelling, as VS Code merges a terminal's environment: `PATH` replaces an inherited `Path`.
+ */
+export function mergeEnv(base: NodeJS.ProcessEnv, ...layers: Readonly<Record<string, string>>[]): Record<string, string> {
+	const out: Record<string, string> = {};
+	const names = new Map<string, string>();
+	const key = (name: string) => (process.platform === "win32" ? name.toUpperCase() : name);
+	const set = (name: string, value: string) => {
+		const known = names.get(key(name));
+		if (known === undefined) names.set(key(name), name);
+		out[known ?? name] = value;
+	};
+	for (const [name, value] of Object.entries(base)) if (value !== undefined) set(name, value);
+	for (const layer of layers) for (const [name, value] of Object.entries(layer)) set(name, value);
+	return out;
+}
+
 /** Case-insensitive on Windows, normalized separators. */
 export function normPath(p: string): string {
 	const resolved = path.resolve(p);

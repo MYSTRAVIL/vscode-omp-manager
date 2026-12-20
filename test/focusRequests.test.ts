@@ -4,8 +4,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import * as vscode from "vscode";
-import { type FocusRequest, FocusRequestHandler, launcherEnv, parseFocusRequest, takeFocusRequest, workspaceTarget } from "../src/focusRequests";
-import type { TerminalTracker } from "../src/tracker";
+import { launcherEnv } from "../src/config";
+import { type FocusRequest, FocusRequestHandler, parseFocusRequest, takeFocusRequest, workspaceTarget } from "../src/focusRequests";
+import type { SessionHost } from "../src/hosts";
+import type { SessionTracker } from "../src/tracker";
 
 const ID = "c1b8e775-b0c9-4e1e-8f0a-4d3c9a430d2f";
 const NOW = 1_794_700_000_000;
@@ -139,17 +141,17 @@ const shown: unknown[] = [];
 const raised: string[] = [];
 const logs: string[] = [];
 let handler: FocusRequestHandler | undefined;
-// Called by the fake terminal's show(), so a test can wait for the signal instead of a delay.
+// Called by the fake session's show(), so a test can wait for the signal instead of a delay.
 let onShow: (() => void) | undefined;
 
-function open(win: Window, runs: Record<string, vscode.Terminal | undefined>, raise: (workspace: string) => Promise<void> = async (w) => void raised.push(w)) {
+function open(win: Window, runs: Record<string, SessionHost | undefined>, raise: (workspace: string) => Promise<void> = async (w) => void raised.push(w)) {
 	Object.assign(vscode.window, { state: { focused: win.focused, active: win.focused } });
 	Object.assign(vscode.workspace, { workspaceFile: win.workspaceFile, workspaceFolders: win.folders });
 	const log = (level: string) => (message: string) => void logs.push(`${level}: ${message}`);
 	const tracker = {
 		log: { info: log("info"), warn: log("warn"), error: log("error") },
-		terminalOf: (sessionId: string, pid: number) => runs[sessionId] ?? runs[`pid:${pid}`],
-	} as unknown as Pick<TerminalTracker, "terminalOf" | "log">;
+		hostOf: (sessionId: string, pid: number) => runs[sessionId] ?? runs[`pid:${pid}`],
+	} as unknown as Pick<SessionTracker, "hostOf" | "log">;
 	handler = new FocusRequestHandler(tracker, dir, raise);
 	handler.start();
 }
@@ -159,7 +161,7 @@ const terminal = {
 		shown.push(preserveFocus);
 		onShow?.();
 	},
-} as unknown as vscode.Terminal;
+} as unknown as SessionHost;
 const inApp = (focused: boolean): Window => ({ focused, folders: [{ uri: { scheme: "file", fsPath: APP } }] });
 
 // One hook, in this order: a watcher holds its directory open, and Windows will not delete it meanwhile.

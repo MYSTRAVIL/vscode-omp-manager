@@ -7,7 +7,7 @@ import { afterEach, beforeEach, test } from "node:test";
 import { promisify } from "node:util";
 import * as vscode from "vscode";
 import { LaunchRequestHandler, marksWindow, matchesFolder, parseRequest, sweep, takeRequest } from "../src/launchRequests";
-import type { TerminalClose, TerminalTracker } from "../src/tracker";
+import type { SessionClose, SessionTracker } from "../src/tracker";
 
 const ID = "5b0c9e1e-7f0a-4d3c-9a43-0d2f6c1b8e77";
 const NOW = 1_794_700_000_000;
@@ -170,13 +170,13 @@ async function openWindow(newWindow: boolean) {
 	fs.mkdirSync(requests);
 	const now = Date.now();
 	fs.writeFileSync(path.join(requests, `${ID}.json`), JSON.stringify(request({ newWindow, createdAt: now, expiresAt: now + 60_000 })));
-	const closes = new vscode.EventEmitter<TerminalClose>();
+	const closes = new vscode.EventEmitter<SessionClose>();
 	const log = (message: string) => void logs.push(message);
 	const tracker = {
 		log: { info: log, warn: log, error: log },
 		launch: () => undefined,
-		onDidCloseTerminal: closes.event,
-	} as unknown as Pick<TerminalTracker, "launch" | "log" | "onDidCloseTerminal">;
+		onDidCloseSession: closes.event,
+	} as unknown as Pick<SessionTracker, "launch" | "log" | "onDidCloseSession">;
 	handler = new LaunchRequestHandler(tracker, { id: "mystravil.omp-manager", packageJSON: { version: "0.0.0" } }, now);
 	await handler.start();
 	assert.equal(logs.filter((l) => l.includes("this window was opened for it")).length, newWindow ? 1 : 0, "marked as asked");

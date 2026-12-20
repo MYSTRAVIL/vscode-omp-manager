@@ -3,7 +3,7 @@ import * as path from "node:path";
 import * as vscode from "vscode";
 import { isWithin, normPath } from "./config";
 import type { SessionIndex, SessionInfo } from "./sessions";
-import type { SessionState, TerminalTracker } from "./tracker";
+import type { SessionState, SessionTracker } from "./tracker";
 import { refreshMinutes, showPace, type UsageService, usagePools, visibleProviders, warnPercent } from "./usage";
 import { worktreeFolders } from "./worktrees";
 
@@ -438,7 +438,7 @@ export class OmpViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
 
 	constructor(
 		private readonly index: SessionIndex,
-		private readonly tracker: TerminalTracker,
+		private readonly tracker: SessionTracker,
 		private readonly usage: UsageService,
 		/** `cwd`: set when started from a folder group's header. */
 		private readonly onNew: (cwd?: string) => void,

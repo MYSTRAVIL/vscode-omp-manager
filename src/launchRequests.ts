@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import * as vscode from "vscode";
 import { agentDir, normPath } from "./config";
-import type { TerminalClose, TerminalTracker } from "./tracker";
+import type { SessionClose, SessionTracker } from "./tracker";
 
 // Launch requests let another program on this machine (omp-remote, for one) start omp in the
 // VS Code window that has a project folder open, or in a new window it opened for the purpose.
@@ -288,7 +288,7 @@ export class LaunchRequestHandler implements vscode.Disposable {
 	private openedForRequest = false;
 
 	constructor(
-		private readonly tracker: Pick<TerminalTracker, "launch" | "log" | "onDidCloseTerminal">,
+		private readonly tracker: Pick<SessionTracker, "launch" | "log" | "onDidCloseSession">,
 		private readonly extension: Pick<vscode.Extension<unknown>, "id" | "packageJSON">,
 		/** When this window's extension activated. */
 		private readonly activatedAt: number,
@@ -316,7 +316,7 @@ export class LaunchRequestHandler implements vscode.Disposable {
 			this.tracker.log.warn(`No VS Code launcher found for ${HANDLER_FILE}; launch requests can only reach open windows`);
 		}
 		sweep(dir);
-		this.disposables.push(this.tracker.onDidCloseTerminal((close) => this.onTerminalClose(dir, close)));
+		this.disposables.push(this.tracker.onDidCloseSession((close) => this.onSessionClose(dir, close)));
 		this.watcher = watchRequests(dir, (name) => this.consider(dir, name));
 	}
 
@@ -341,8 +341,8 @@ export class LaunchRequestHandler implements vscode.Disposable {
 	 * session in VS Code (`/exit`, Ctrl+C, the tab's close button) leaves no end marker, so the
 	 * window stays open. omp's own exit record cannot tell these apart.
 	 */
-	private onTerminalClose(dir: string, { key, last }: TerminalClose): void {
-		// Every close consumes its marker, in every window, so none outlives its terminal.
+	private onSessionClose(dir: string, { key, last }: SessionClose): void {
+		// Every close consumes its marker, in every window, so none outlives its session.
 		const ended = consumeEndMarker(dir, key);
 		if (!last || !this.openedForRequest || !vscode.workspace.getConfiguration("omp").get<boolean>("closeLaunchedWindow", true)) return;
 		if (!ended) {
