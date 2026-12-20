@@ -8,7 +8,7 @@ import { type Renderer, type SessionHost, TerminalHost, wantedRenderer } from ".
 import { leaseHeld } from "./lease";
 import { loadPty } from "./pty";
 import type { SessionIndex } from "./sessions";
-import { TERN_ENV, TernHost } from "./tern";
+import { TERN_ENV, TernHost, ternOmpOverlay } from "./tern";
 
 /** Env var the omp-side hook reads to tie a session to the terminal or Tern tab that runs it. */
 export const TERMINAL_ENV = "OMP_VSCODE_TERMINAL";
@@ -429,7 +429,14 @@ export class SessionTracker implements vscode.Disposable {
 		const pty = loadPty().pty;
 		if (!pty) throw new Error("node-pty is not loaded");
 		const title = opts.sessionFile ? this.index.find(opts.sessionFile)?.title : undefined;
-		return new TernHost(this.ctx, pty, { file: ompExecutable(), args, cwd: opts.cwd, env: full, preserveFocus: opts.preserveFocus, label: key.slice(0, 8), title }, this.log);
+		// Last, so it wins over a --config in omp.extraArgs or a launch request's arguments.
+		const ternArgs = [...args];
+		try {
+			ternArgs.push("--config", ternOmpOverlay(this.ctx.globalStorageUri.fsPath));
+		} catch (err) {
+			this.log.warn(`[${key.slice(0, 8)}] could not write the omp settings for Tern sessions, so the mouse wheel may not scroll: ${err}`);
+		}
+		return new TernHost(this.ctx, pty, { file: ompExecutable(), args: ternArgs, cwd: opts.cwd, env: full, preserveFocus: opts.preserveFocus, label: key.slice(0, 8), title }, this.log);
 	}
 
 	/**

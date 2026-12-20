@@ -20,6 +20,38 @@ const EXIT_WAIT_MS = 5000;
 /** Environment that makes omp draw for Tern, added over the session's own. */
 export const TERN_ENV: Readonly<Record<string, string>> = { TERM_PROGRAM: "tern", TERM_PROGRAM_VERSION: TERN_VERSION, COLORTERM: "truecolor" };
 
+// omp settings for Tern sessions only, passed as a `--config` overlay after the user's arguments.
+// With `tui.mouse` on, omp keeps mouse tracking for its native interface too, and Tern then sends
+// the wheel and clicks to omp as mouse reports, which omp ignores there: the tab does not scroll.
+// A Tern session needs no mouse tracking: clicks on omp's interface reach it as Tern events, links
+// through onOpenUrl. omp still reads the user's own config for everything else.
+const OMP_OVERLAY = "# Written by omp-manager for its Tern sessions. Edits are overwritten.\ntui:\n  mouse: false\n";
+
+/**
+ * The path of the omp config overlay for Tern sessions in `storage`, written when missing or out
+ * of date. Throws when it cannot be written: omp fails to start with a `--config` file it cannot read.
+ */
+export function ternOmpOverlay(storage: string): string {
+	const file = path.join(storage, "omp-tern.yml");
+	try {
+		if (fs.readFileSync(file, "utf8") === OMP_OVERLAY) return file;
+	} catch {
+		// Not written yet.
+	}
+	fs.mkdirSync(storage, { recursive: true });
+	// Through a file of its own, so an omp starting in another window never reads it half written.
+	const part = `${file}.${process.pid}.tmp`;
+	fs.writeFileSync(part, OMP_OVERLAY);
+	try {
+		fs.renameSync(part, file);
+	} catch (err) {
+		fs.rmSync(part, { force: true });
+		// Windows refuses the rename while an omp reads the file another window just wrote.
+		if (fs.readFileSync(file, "utf8") !== OMP_OVERLAY) throw err;
+	}
+	return file;
+}
+
 /**
  * The window titles (OSC 0 and 2) in `text`, and the tail to prepend to the next chunk when a
  * title sequence is cut off at the end.

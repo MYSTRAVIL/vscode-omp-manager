@@ -44,6 +44,7 @@ Set `omp.renderer` to `tern`, or run **OMP: New Session in Tern** for one sessio
 - **Editor area only.** Tern sessions ignore `omp.terminalLocation`; **Open in Panel** always opens a terminal.
 - **Closing the tab ends its omp**, without asking. Reloading the window ends it too, and restore opens it again with `--resume`, as for a terminal.
 - **Keys go to omp**, including `Ctrl+P`, `Ctrl+C` and `Ctrl+W`. The keys in `omp.tern.vscodeKeys` go to VS Code instead: by default the Command Palette, tab switching, the side bar views and this extension's `Ctrl+Alt+O` keys. `Ctrl+V` pastes text; with a picture on the clipboard, omp attaches the picture. `Ctrl+Shift+C` copies the selection.
+- **omp runs with mouse tracking off** in a Tern tab, whatever `tui.mouse` says in your omp config, so the mouse wheel scrolls the tab. Clicks on omp's cards and links still work: Tern hands them to omp itself. omp-manager passes this as a `--config` overlay file in its storage folder, and only to Tern sessions; terminal sessions keep your setting.
 - Links to web pages open in your browser, and links to files open in the editor.
 - Scripts that Tern's built-in fonts lack, such as Chinese, Japanese and Korean, load from Noto fonts on GitHub the first time they appear.
 

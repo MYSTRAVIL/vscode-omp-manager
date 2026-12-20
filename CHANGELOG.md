@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.1
+
+- The mouse wheel scrolls a Tern session when your omp config turns on `tui.mouse`. Until now omp kept tracking the mouse in a Tern tab, so Tern sent the wheel to omp, which ignored it, and only Shift+wheel scrolled; clicks on omp's cards could fail as well. Tern sessions now run omp with mouse tracking off. Terminal sessions keep your setting.
+
 ## 0.9.0
 
 - New, experimental: Tern sessions. Set `omp.renderer` to `tern`, or run **OMP: New Session in Tern**, and omp opens in an editor tab drawn by [Tern](https://github.com/stencil-hq/tern)'s renderer instead of a VS Code terminal, with omp's native interface: Mermaid diagrams, math, diffs, images and live pages. Status, notifications, restore, launch and focus requests work as for terminal sessions, and each restored session comes back the way it was open. The first Tern session downloads Tern's renderer, about 108 MB, and checks it against hashes pinned in the extension. It needs WebGPU; where there is none, the tab offers to reopen the session in a VS Code terminal. The README section "Tern sessions" lists what else differs, such as which keys go to VS Code (`omp.tern.vscodeKeys`). Terminal sessions stay the default and work as before.
