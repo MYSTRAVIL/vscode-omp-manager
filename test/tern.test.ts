@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { mergeEnv } from "../src/config";
-import { parseTitles, splitLocation } from "../src/tern";
+import { parseTitles, splitLocation, ternChatWidth } from "../src/tern";
 import { checkAsset, olderVersion } from "../src/ternAssets";
 
 test("window titles come from OSC 0 and 2 with either terminator, the last one wins", () => {
@@ -20,6 +20,16 @@ test("a title cut off at the end of a chunk is completed by the next one", () =>
 	const second = parseTitles(`${first.rest}g title\x07more`);
 	assert.deepEqual(second.titles, ["π > Long title"]);
 	assert.equal(second.rest, "");
+});
+
+test("every omp.tern.chatWidth choice reaches Tern as is, and anything else is Tern's reading column", () => {
+	const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "..", "package.json"), "utf8"));
+	const sections: { properties: Record<string, { enum?: unknown[]; default?: unknown }> }[] = manifest.contributes.configuration;
+	const setting = sections.map((s) => s.properties["omp.tern.chatWidth"]).find(Boolean);
+	assert.deepEqual(setting?.enum?.map(ternChatWidth), setting?.enum, "Tern's embed takes only reading and full");
+	assert.equal(ternChatWidth(setting?.default), "reading");
+	assert.equal(ternChatWidth("wide"), "reading", "a hand-edited value Tern does not know");
+	assert.equal(ternChatWidth(undefined), "reading");
 });
 
 test("tool locations keep Windows drive letters and lose their line and column", () => {

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.10.0
+
+- New setting `omp.tern.chatWidth`. Set it to `full` and omp's chat in a Tern session uses the tab's whole width instead of Tern's reading column of about 880 pixels, which looks narrow in a wide editor. A change applies to open Tern tabs at once.
+
 ## 0.9.1
 
 - The mouse wheel scrolls a Tern session when your omp config turns on `tui.mouse`. Until now omp kept tracking the mouse in a Tern tab, so Tern sent the wheel to omp, which ignored it, and only Shift+wheel scrolled; clicks on omp's cards could fail as well. Tern sessions now run omp with mouse tracking off. Terminal sessions keep your setting.

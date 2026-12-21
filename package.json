@@ -2,7 +2,7 @@
   "name": "omp-manager",
   "displayName": "OMP Session Manager",
   "description": "Oh My Pi sidebar: usage limits, session history, one-click resume, and terminal restore across VS Code restarts.",
-  "version": "0.9.1",
+  "version": "0.10.0",
   "publisher": "mystravil",
   "license": "MIT",
   "repository": {
@@ -347,6 +347,19 @@
               "ctrl+alt+o w"
             ],
             "markdownDescription": "Keys that go to VS Code instead of omp while a Tern session has focus, in keybinding spelling such as `ctrl+shift+p` or `f1`. A two-part entry such as `ctrl+k ctrl+s` sends the next key to VS Code too. Every other key goes to omp, including `ctrl+p`, `ctrl+c` and `ctrl+w`. On macOS write `cmd` for ⌘."
+          },
+          "omp.tern.chatWidth": {
+            "type": "string",
+            "enum": [
+              "reading",
+              "full"
+            ],
+            "enumDescriptions": [
+              "Tern's reading column: the chat is about 880 pixels wide, centered in the tab.",
+              "The tab's whole width. The composer stays a little narrower than the text."
+            ],
+            "default": "reading",
+            "markdownDescription": "How wide omp's chat is in a Tern session. A change applies to open Tern tabs at once."
           },
           "omp.terminalIcon": {
             "type": "string",

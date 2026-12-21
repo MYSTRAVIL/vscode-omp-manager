@@ -32,6 +32,8 @@ document.addEventListener("securitypolicyviolation", (e) => post({ type: "log", 
 /** @type {any} */
 let surface;
 let starting = false;
+/** `reading` or `full`, from `omp.tern.chatWidth`. */
+let chatWidth = "reading";
 
 function focus() {
 	// Tern keeps DOM focus on its own text field while one is open; only take it when nothing inside has it.
@@ -147,9 +149,10 @@ window.addEventListener(
 
 // ---- Renderer ----
 
-/** @param {{ glue: string, wasm: string, theme: string, chords: KeySpec[][] }} m */
+/** @param {{ glue: string, wasm: string, theme: string, chords: KeySpec[][], chatWidth: string }} m */
 async function start(m) {
 	chords = m.chords;
+	chatWidth = m.chatWidth;
 	if (surface || starting) return;
 	starting = true;
 	showStatus("Starting Tern…");
@@ -167,12 +170,16 @@ async function start(m) {
 		const { default: init, mountSurface } = await import(m.glue);
 		await init({ module_or_path: m.wasm });
 		canvas.addEventListener("stencil-crash", (e) => fail(`Tern stopped after an error: ${/** @type {CustomEvent} */ (e).detail}`));
+		const width = chatWidth;
 		surface = await mountSurface(canvas, {
 			theme: m.theme,
+			chatWidth: width,
 			onWrite: send,
 			onResize: (/** @type {number} */ cols, /** @type {number} */ rows) => post({ type: "resize", cols, rows }),
 			onOpenUrl: (/** @type {string} */ url) => post({ type: "openUrl", url }),
 		});
+		// The setting changed while Tern mounted.
+		if (chatWidth !== width) surface.setChatWidth(chatWidth);
 		status.className = "";
 		focus();
 	} catch (err) {
@@ -196,6 +203,10 @@ window.addEventListener("message", (e) => {
 			break;
 		case "keys":
 			chords = m.chords;
+			break;
+		case "chatWidth":
+			chatWidth = m.chatWidth;
+			surface?.setChatWidth(chatWidth);
 			break;
 		case "focus":
 			focus();
