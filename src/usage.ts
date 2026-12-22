@@ -55,6 +55,7 @@ const PROVIDER_NAMES: Record<string, string> = {
 	"openai-codex": "Codex",
 	openai: "OpenAI",
 	"google-gemini-cli": "Gemini",
+	stencil: "omp pass",
 };
 
 export function visibleProviders(providers: UsageProvider[]): UsageProvider[] {
@@ -181,6 +182,11 @@ function text(value: unknown): string | undefined {
 	return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
+/** `value` without a leading provider name: "Claude 5 Hour" under "Claude" reads "5 Hour", the name alone "". */
+function afterName(value: string, name: string): string {
+	return value === name ? "" : value.startsWith(`${name} `) ? value.slice(name.length + 1) : value;
+}
+
 /**
  * `names`: account email or id (lowercased) -> name, from `omp.usage.accountNames`. A named account
  * heads its meters with that name, others with their plan (omp 19+, "Max 20x").
@@ -197,9 +203,12 @@ export function parseUsage(stdout: string, names: Readonly<Record<string, string
 		const email = text(meta.email);
 		const accountId = text(meta.accountId);
 		const named = (email && names[email.toLowerCase()]) || (accountId && names[accountId.toLowerCase()]) || undefined;
-		const qualifier = named ?? text(meta.subscriptionPlan);
+		// omp pass names its plan "omp pass Pro": the heading reads "omp pass Pro", not "omp pass omp pass Pro".
+		const qualifier = named ?? (afterName(text(meta.subscriptionPlan) ?? "", base) || undefined);
+		const rawLimits = report.limits ?? [];
+		const labels = rawLimits.map((l) => afterName(l.label ?? l.window?.label ?? "Limit", base));
 		const limits: UsageLimit[] = [];
-		for (const l of report.limits ?? []) {
+		for (const [j, l] of rawLimits.entries()) {
 			const a = l.amount ?? {};
 			const fraction =
 				typeof a.usedFraction === "number"
@@ -207,10 +216,12 @@ export function parseUsage(stdout: string, names: Readonly<Record<string, string
 					: typeof a.used === "number" && a.limit
 						? a.used / a.limit
 						: 0;
-			const label = l.label ?? l.window?.label ?? "Limit";
+			// omp pass labels both its limits "omp pass": the window ("5 Hour", "Weekly") tells them apart.
+			// The warn-once state and pools go by label, so each window needs its own.
+			let label = labels[j];
+			if (!label || labels.indexOf(label) !== labels.lastIndexOf(label)) label = l.window?.label ?? (label || base);
 			limits.push({
-				// "Claude 5 Hour" under a "Claude Max 20x" heading reads as "5 Hour".
-				label: label.startsWith(`${base} `) ? label.slice(base.length + 1) : label,
+				label,
 				usedPercent: Math.round(Math.min(Math.max(fraction, 0), 1) * 100),
 				resetsAt: l.window?.resetsAt,
 				windowMs: l.window?.durationMs,

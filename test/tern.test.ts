@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { mergeEnv } from "../src/config";
-import { parseTitles, splitLocation, ternChatWidth } from "../src/tern";
+import { findKeyboardQuery, parseTitles, splitLocation, ternChatWidth } from "../src/tern";
 import { checkAsset, olderVersion } from "../src/ternAssets";
 
 test("window titles come from OSC 0 and 2 with either terminator, the last one wins", () => {
@@ -20,6 +20,15 @@ test("a title cut off at the end of a chunk is completed by the next one", () =>
 	const second = parseTitles(`${first.rest}g title\x07more`);
 	assert.deepEqual(second.titles, ["π > Long title"]);
 	assert.equal(second.rest, "");
+});
+
+test("omp's kitty keyboard query is found once, also when a chunk ends inside it", () => {
+	const whole = findKeyboardQuery("\x1b[?2004h\x1b[?u");
+	assert.equal(whole.found, true);
+	assert.equal(findKeyboardQuery(`${whole.rest}\x1b[c`).found, false, "answered already");
+	const first = findKeyboardQuery("\x1b[?2004h\x1b[?");
+	assert.equal(first.found, false);
+	assert.equal(findKeyboardQuery(`${first.rest}u\x1b[c`).found, true);
 });
 
 test("every omp.tern.chatWidth choice reaches Tern as is, and anything else is Tern's reading column", () => {

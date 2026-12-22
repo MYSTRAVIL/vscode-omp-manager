@@ -65,6 +65,17 @@ export function parseTitles(text: string): { titles: string[]; rest: string } {
 	return { titles, rest };
 }
 
+// omp asks which kitty keyboard flags are set (`CSI ? u`) to learn whether the terminal knows that
+// protocol. An embedded Tern knows it but drops its answer to such queries, so omp stayed with the old
+// encoding, where Shift+Enter and Ctrl+J are plain Enter. This answers for Tern: known, no flags set.
+const KEYBOARD_QUERY = "\x1b[?u";
+const KEYBOARD_REPLY = "\x1b[?0u";
+
+/** Whether `text` asks for the kitty keyboard flags, and the tail to prepend to the next chunk. */
+export function findKeyboardQuery(text: string): { found: boolean; rest: string } {
+	return { found: text.includes(KEYBOARD_QUERY), rest: text.slice(1 - KEYBOARD_QUERY.length) };
+}
+
 /** `file` with a `:line` or `:line:column` suffix taken off, as tools print locations. */
 export function splitLocation(target: string): { file: string; line?: number; column?: number } {
 	const m = /^(.*?)(?::(\d+))?(?::(\d+))?$/.exec(target);
@@ -146,6 +157,7 @@ export class TernHost implements SessionHost, vscode.Disposable {
 	private outbox = "";
 	private outTimer: NodeJS.Timeout | undefined;
 	private titleRest = "";
+	private queryRest = "";
 	private readonly decoder = new TextDecoder();
 	private readonly encoder = new TextEncoder();
 	private readonly disposables: vscode.Disposable[] = [];
@@ -351,6 +363,9 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 		this.titleRest = rest;
 		const title = titles.at(-1);
 		if (title !== undefined) this.panel.title = title.trim() || "omp";
+		const query = findKeyboardQuery(this.queryRest + data);
+		this.queryRest = query.rest;
+		if (query.found && !this.procExited) this.proc?.write(KEYBOARD_REPLY);
 		this.outbox += data;
 		this.outTimer ??= setTimeout(() => this.flush(), OUTPUT_BATCH_MS);
 	}

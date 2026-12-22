@@ -121,7 +121,8 @@ export class UsageMonitor implements vscode.Disposable {
 		if (!snapshot || !vscode.workspace.getConfiguration("omp.usage").get<boolean>("notifyOnWarn", true)) return;
 		const threshold = warnPercent();
 		const now = Date.now();
-		// Account key + label -> reset time of the window already warned about; null when omp gave none.
+		// Account key + limit label -> reset time of the window already warned about; null when omp gave
+		// none. parseUsage labels each window apart, so a warning for one window keeps the other's.
 		const warned = { ...this.state.get<Record<string, number | null>>(UsageMonitor.WARNED_KEY, {}) };
 		let changed = false;
 		for (const p of visibleProviders(snapshot.providers)) {

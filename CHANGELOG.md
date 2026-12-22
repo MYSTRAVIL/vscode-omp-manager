@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.10.1
+
+- `Ctrl+C` in a Tern session copies when text is selected in the tab, as in VS Code's terminal. With nothing selected it goes to omp as before. Until now every `Ctrl+C` went to omp, so with text selected nothing was copied and omp cleared your draft. Tern keeps the selection after a copy, also while you type, so click in the tab before you use `Ctrl+C` for omp again. `Ctrl+Shift+C` still copies.
+- `Shift+Enter` and `Ctrl+J` start a new line in omp's prompt in a Tern session. Until now both sent the prompt. Other keys that omp could not tell apart there, such as `Ctrl+Enter` and Enter, now reach it as pressed.
+- Switching to a Tern tab puts the cursor in omp's prompt, so you can type at once. Until now letters went nowhere until you clicked into the tab.
+- An omp pass account (omp 19.8 and later) heads its meters "omp pass Pro" in the usage view, with one meter per window: "5 Hour" and "Weekly". Until now the heading read "stencil omp pass Pro" and both meters read "omp pass". A limit warning for one window also kept the other window from warning until the first window reset; each window now warns on its own.
+
 ## 0.10.0
 
 - New setting `omp.tern.chatWidth`. Set it to `full` and omp's chat in a Tern session uses the tab's whole width instead of Tern's reading column of about 880 pixels, which looks narrow in a wide editor. A change applies to open Tern tabs at once.

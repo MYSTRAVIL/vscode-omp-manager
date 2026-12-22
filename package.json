@@ -2,7 +2,7 @@
   "name": "omp-manager",
   "displayName": "OMP Session Manager",
   "description": "Oh My Pi sidebar: usage limits, session history, one-click resume, and terminal restore across VS Code restarts.",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "publisher": "mystravil",
   "license": "MIT",
   "repository": {
@@ -346,7 +346,7 @@
               "ctrl+alt+o r",
               "ctrl+alt+o w"
             ],
-            "markdownDescription": "Keys that go to VS Code instead of omp while a Tern session has focus, in keybinding spelling such as `ctrl+shift+p` or `f1`. A two-part entry such as `ctrl+k ctrl+s` sends the next key to VS Code too. Every other key goes to omp, including `ctrl+p`, `ctrl+c` and `ctrl+w`. On macOS write `cmd` for ⌘."
+            "markdownDescription": "Keys that go to VS Code instead of omp while a Tern session has focus, in keybinding spelling such as `ctrl+shift+p` or `f1`. A two-part entry such as `ctrl+k ctrl+s` sends the next key to VS Code too. Every other key goes to omp, including `ctrl+p` and `ctrl+w`; `ctrl+c` copies when text is selected and goes to omp when nothing is. On macOS write `cmd` for ⌘."
           },
           "omp.tern.chatWidth": {
             "type": "string",

@@ -36,8 +36,14 @@ let starting = false;
 let chatWidth = "reading";
 
 function focus() {
-	// Tern keeps DOM focus on its own text field while one is open; only take it when nothing inside has it.
-	if (!document.activeElement || document.activeElement === document.body) canvas.focus();
+	// Characters reach Tern only through its hidden text field beside the canvas, which is aria-hidden
+	// while nothing takes text. With the canvas focused, only keys like Enter and Ctrl chords arrive.
+	// Focus on anything else in the page stays there.
+	const at = document.activeElement;
+	if (!at || at === document.body || at === canvas) {
+		const field = /** @type {HTMLElement | null} */ (canvas.parentElement?.querySelector("textarea:not([aria-hidden])"));
+		(field ?? canvas).focus();
+	}
 	surface?.focus();
 }
 window.addEventListener("focus", focus);
@@ -81,6 +87,29 @@ function goesToVsCode(e) {
 const override = (e, key, value) => Object.defineProperty(e, key, { value, configurable: true });
 // Tern's web build reads modifiers as on a Mac. On a Mac that is right; elsewhere see below.
 const pc = !/Mac|iPhone|iPad|iPod/.test(navigator.platform);
+/** Ctrl and `letter` alone, by the US key where the layout has no Latin letters. @param {KeyboardEvent} e @param {string} letter */
+const isCtrl = (e, letter) =>
+	e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && (/^[ -~]$/.test(e.key) ? e.key.toLowerCase() === letter : e.code === `Key${letter.toUpperCase()}`);
+
+/** Tern answered the last `copy` event with text. */
+let fieldCopied = false;
+// On the window, after Tern's own listener on the document.
+window.addEventListener("copy", (e) => (fieldCopied = e.defaultPrevented));
+
+/**
+ * A PC's Ctrl+C that Tern got as its own copy chord. Tern takes the key when it copied; when nothing
+ * is selected, the key goes to omp. @param {KeyboardEvent} e
+ */
+function copyOrInterrupt(e) {
+	if (e.defaultPrevented) return;
+	e.preventDefault();
+	// Tern's text fields, such as its find bar, copy on the browser's copy event instead.
+	fieldCopied = false;
+	document.execCommand("copy");
+	if (fieldCopied) return;
+	// Again as Ctrl+C in Tern's reading, so Tern sends it after the keys typed before it.
+	e.target?.dispatchEvent(new KeyboardEvent("keydown", { key: e.key, code: e.code, metaKey: true, repeat: e.repeat, cancelable: true }));
+}
 
 for (const type of ["keydown", "keyup"]) {
 	// Capture on the window runs before Tern's listeners on the canvas and its text field.
@@ -96,9 +125,9 @@ for (const type of ["keydown", "keyup"]) {
 			}
 			// Tern's web build reads modifiers as on a Mac, so a PC's Ctrl arrives as Cmd and no Ctrl
 			// chord reaches omp. It reads the Windows key as Ctrl: report Ctrl as that. AltGr (Ctrl+Alt
-			// on Windows) types characters, and Ctrl+V must stay Ctrl+V so the browser fires its paste.
-			const paste = e.code === "KeyV" && !e.shiftKey && !e.altKey;
-			if (pc && e.ctrlKey && !e.metaKey && !paste && !e.getModifierState("AltGraph")) {
+			// on Windows) types characters, Ctrl+V must stay Ctrl+V so the browser fires its paste, and
+			// Ctrl+C is Tern's copy chord as it is (copyOrInterrupt).
+			if (pc && e.ctrlKey && !e.metaKey && !isCtrl(e, "v") && !isCtrl(e, "c") && !e.getModifierState("AltGraph")) {
 				override(e, "ctrlKey", false);
 				override(e, "metaKey", true);
 			}
@@ -106,8 +135,11 @@ for (const type of ["keydown", "keyup"]) {
 		true,
 	);
 	// VS Code's wrapper listens on the window; stopping the key below it keeps it from the workbench.
-	document.addEventListener(type, (e) => {
-		if (!toVsCode.has(e)) e.stopPropagation();
+	document.addEventListener(type, (event) => {
+		const e = /** @type {KeyboardEvent} */ (event);
+		if (toVsCode.has(e)) return;
+		e.stopPropagation();
+		if (pc && type === "keydown" && isCtrl(e, "c")) copyOrInterrupt(e);
 	});
 }
 

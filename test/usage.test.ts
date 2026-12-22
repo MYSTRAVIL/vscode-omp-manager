@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
+import * as vscode from "vscode";
 import {
 	paceHeadroom,
 	parseUsage,
@@ -12,6 +13,36 @@ import {
 	type UsageSnapshot,
 	usagePools,
 } from "../src/usage";
+import { UsageMonitor } from "../src/usageMonitor";
+
+/**
+ * An omp pass account's report in the shape omp 19.8.6 gives it (`packages/ai/src/usage/stencil.ts`
+ * `parseStencilUsageBody`, plan name from its tests): both limits are labelled "omp pass".
+ */
+function stencilReport(account: string, used5h: number, usedWeekly: number, now = 1_900_000_000_000) {
+	const limit = (id: string, label: string, durationMs: number, used: number, resetsAt: number) => ({
+		id: `stencil:${id}`,
+		label: "omp pass",
+		scope: { provider: "stencil", windowId: id, shared: true },
+		window: { id, label, durationMs, resetsAt },
+		amount: { used: used * 100, limit: 100, remaining: 100 - used * 100, usedFraction: used, remainingFraction: 1 - used, unit: "percent" },
+		status: used >= 0.9 ? "warning" : "ok",
+	});
+	return {
+		provider: "stencil",
+		fetchedAt: now,
+		limits: [limit("5h", "5 Hour", 18_000_000, used5h, now + 3_600_000), limit("7d", "Weekly", 604_800_000, usedWeekly, now + 259_200_000)],
+		metadata: {
+			endpoint: "https://api.stencil.so/v1/usage",
+			pollAfterMs: 15_000,
+			workspaceId: "wrk_test",
+			subscriptionPlan: "omp pass Pro",
+			planStatus: "active",
+			accountId: account,
+			email: `${account}@example.com`,
+		},
+	};
+}
 
 test("reads used fraction, reset time, and status per limit, grouped by provider", () => {
 	const providers = parseUsage(
@@ -97,6 +128,29 @@ test("tells two accounts on one plan apart: own key, then a name from settings o
 		["anthropic:id-a", "Claude first"],
 		["anthropic:id-b", "Claude second"],
 	]);
+});
+
+test("an omp pass account reads 'omp pass Pro' and labels its two limits by window", () => {
+	const [p] = parseUsage(JSON.stringify({ reports: [stencilReport("acct-a", 0.42, 0.93)] }));
+	assert.deepEqual(p, {
+		id: "stencil",
+		key: "stencil:acct-a",
+		name: "omp pass Pro",
+		limits: [
+			{ label: "5 Hour", usedPercent: 42, resetsAt: 1_900_003_600_000, windowMs: 18_000_000, status: "ok" },
+			{ label: "Weekly", usedPercent: 93, resetsAt: 1_900_259_200_000, windowMs: 604_800_000, status: "warning" },
+		],
+	});
+	// A report with one of the two limits still names its window.
+	const one = stencilReport("acct-a", 0.42, 0.93);
+	one.limits = one.limits.slice(1);
+	assert.deepEqual(parseUsage(JSON.stringify({ reports: [one] }))[0].limits.map((l) => l.label), ["Weekly"]);
+	// Two omp pass accounts pool per window.
+	const pools = usagePools(parseUsage(JSON.stringify({ reports: [stencilReport("acct-a", 0.4, 0.9), stencilReport("acct-b", 0.2, 0.5)] })));
+	assert.deepEqual(
+		pools.map((pool) => [pool.name, pool.limits.map((l) => [l.label, l.usedPercent])]),
+		[["omp pass, 2 accounts", [["5 Hour", 30], ["Weekly", 70]]]],
+	);
 });
 
 test("clamps percentages to 0-100 and survives a zero limit", () => {
@@ -198,4 +252,47 @@ test("pool pace is the mean of the accounts' elapsed shares minus the pool's use
 	assert.equal(paceHeadroom(a, now), -15);
 	assert.equal(paceHeadroom(b, now), -5);
 	assert.equal(poolHeadroom({ ...pooled, members: [a, { ...b, windowMs: undefined }] }, now), undefined);
+});
+
+test("a limit warning for an omp pass window does not silence the other window", () => {
+	const shown: string[] = [];
+	const showWarningMessage = vscode.window.showWarningMessage;
+	Object.assign(vscode.window, {
+		showWarningMessage: async (message: string) => {
+			shown.push(message.replace(/ \(resets .*\)$/, ""));
+			return undefined;
+		},
+	});
+	const now = Date.now();
+	let snapshot: UsageSnapshot | undefined;
+	const changed = new vscode.EventEmitter<UsageSnapshot>();
+	const usage = {
+		get current() {
+			return snapshot;
+		},
+		onDidChange: changed.event,
+		refresh: async () => {},
+	};
+	const refreshed = (used5h: number, usedWeekly: number) => {
+		snapshot = { providers: parseUsage(JSON.stringify({ reports: [stencilReport("acct-a", used5h, usedWeekly, now)] })), fetchedAt: now };
+		changed.fire(snapshot);
+	};
+	const stored = new Map<string, unknown>();
+	const state = {
+		get: (key: string, fallback?: unknown) => (stored.has(key) ? stored.get(key) : fallback),
+		update: async (key: string, value: unknown) => void stored.set(key, value),
+	};
+	const monitor = new UsageMonitor(usage as unknown as UsageService, state as unknown as vscode.Memento);
+	try {
+		refreshed(0.85, 0.5);
+		assert.deepEqual(shown, ["omp pass Pro 5 Hour limit at 85%"]);
+		refreshed(0.88, 0.93);
+		assert.deepEqual(shown, ["omp pass Pro 5 Hour limit at 85%", "omp pass Pro Weekly limit at 93%"]);
+		// Each window warns once until it resets.
+		refreshed(0.95, 0.97);
+		assert.equal(shown.length, 2);
+	} finally {
+		monitor.dispose();
+		Object.assign(vscode.window, { showWarningMessage });
+	}
 });
