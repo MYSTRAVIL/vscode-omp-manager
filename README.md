@@ -38,7 +38,7 @@ The `OMP` output channel logs each launch with timings: terminal created, proces
 
 Set `omp.renderer` to `tern`, or run **OMP: New Session in Tern** for one session, and omp opens in an editor tab drawn by Tern's renderer instead of a VS Code terminal. omp then shows its native interface: Mermaid diagrams, math, diffs, images and live pages. The sidebar, status, notifications, restore, launch and focus requests work as for terminal sessions. **OMP: New Session in Terminal** and the session context menu's **Open in Terminal** open one session the other way.
 
-- **First use downloads Tern's renderer**, about 108 MB, from Tern's release server into VS Code's storage for this extension. omp-manager checks the files against hashes pinned in the extension, so it only runs the Tern build it was tested with.
+- **First use downloads Tern's renderer**, about 120 MB, from Tern's release server into VS Code's storage for this extension. omp-manager checks the files against hashes pinned in the extension, so it only runs the Tern build it was tested with.
 - **It needs WebGPU.** Without a graphics adapter, for example over a remote desktop or with GPU acceleration turned off, the tab says so and offers to reopen the session in a VS Code terminal.
 - **Each tab costs memory:** about 340 MB for the first and 100 MB or more for each further one, plus GPU memory.
 - **Editor area only.** Tern sessions ignore `omp.terminalLocation`; **Open in Panel** always opens a terminal.

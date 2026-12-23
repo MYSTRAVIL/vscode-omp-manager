@@ -21,8 +21,9 @@ const EXIT_WAIT_MS = 5000;
 export const TERN_ENV: Readonly<Record<string, string>> = { TERM_PROGRAM: "tern", TERM_PROGRAM_VERSION: TERN_VERSION, COLORTERM: "truecolor" };
 
 // omp settings for Tern sessions only, passed as a `--config` overlay after the user's arguments.
-// With `tui.mouse` on, omp keeps mouse tracking for its native interface too, and Tern then sends
-// the wheel and clicks to omp as mouse reports, which omp ignores there: the tab does not scroll.
+// With `tui.mouse` on, omp keeps mouse tracking for its native interface too. Tern 1.0 scrolls that
+// interface with the wheel all the same (0.9 did not), but still sends clicks beside it to omp as mouse
+// reports, and by its source the wheel too while the interface is not up. omp ignores these reports.
 // A Tern session needs no mouse tracking: clicks on omp's interface reach it as Tern events, links
 // through onOpenUrl. omp still reads the user's own config for everything else.
 const OMP_OVERLAY = "# Written by omp-manager for its Tern sessions. Edits are overwritten.\ntui:\n  mouse: false\n";
@@ -71,15 +72,35 @@ export function parseTitles(text: string): { titles: string[]; rest: string } {
 const KEYBOARD_QUERY = "\x1b[?u";
 const KEYBOARD_REPLY = "\x1b[?0u";
 
+// ConPTY starts by asking the terminal what it is (`CSI c`) and holds omp's first output back for 3 s
+// when nothing answers; an embedded Tern drops this answer too. The reply is the one VS Code's own
+// terminal gives. omp's later `CSI c` stay unanswered: omp takes that answer to mean that Tern's
+// `hello`, which comes from the page, is not coming.
+const CONPTY_START = "\x1b[c\x1b[?1004h\x1b[?9001h";
+const CONPTY_REPLY = "\x1b[?1;2c";
+
 /** Whether `text` asks for the kitty keyboard flags, and the tail to prepend to the next chunk. */
 export function findKeyboardQuery(text: string): { found: boolean; rest: string } {
 	return { found: text.includes(KEYBOARD_QUERY), rest: text.slice(1 - KEYBOARD_QUERY.length) };
 }
 
-/** `file` with a `:line` or `:line:column` suffix taken off, as tools print locations. */
+/**
+ * `data` for omp with the line breaks in bracketed pastes as carriage returns, as VS Code's terminal
+ * sends them. Tern sends line feeds, and on Windows ConPTY turns those into Ctrl+Enter once omp has the
+ * keyboard protocol on, also inside a paste, where omp drops them and joins the lines.
+ */
+export function pasteLineBreaks(data: string): string {
+	if (!data.includes("\x1b[200~")) return data;
+	return data.replace(/\x1b\[200~[^]*?\x1b\[201~/g, (paste) => paste.replace(/\r?\n/g, "\r"));
+}
+
+/**
+ * `file` with its position taken off: `:line` or `:line:column` as tools print it, or `#L42` or `#L42C7`
+ * as Tern's file chips write it. Of a range (`:10-20`, `#L10-L20`) the first line counts.
+ */
 export function splitLocation(target: string): { file: string; line?: number; column?: number } {
-	const m = /^(.*?)(?::(\d+))?(?::(\d+))?$/.exec(target);
-	if (!m || !m[2]) return { file: target };
+	const m = /^(.+?)(?::|#L)(\d+)(?:[:C](\d+))?(?:-L?\d+(?:C\d+)?)?$/.exec(target);
+	if (!m) return { file: target };
 	return { file: m[1], line: Number(m[2]), column: m[3] ? Number(m[3]) : undefined };
 }
 
@@ -272,7 +293,7 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 				this.resize(Number(m.cols), Number(m.rows));
 				break;
 			case "input":
-				if (m.data instanceof Uint8Array && this.proc && !this.procExited) this.proc.write(this.decoder.decode(m.data, { stream: true }));
+				if (m.data instanceof Uint8Array && this.proc && !this.procExited) this.proc.write(pasteLineBreaks(this.decoder.decode(m.data, { stream: true })));
 				break;
 			case "openUrl":
 				if (typeof m.url === "string") void this.openLink(m.url);
@@ -366,6 +387,7 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 		this.titleRest = rest;
 		const title = titles.at(-1);
 		if (title !== undefined) this.panel.title = title.trim() || "omp";
+		if (data.includes(CONPTY_START)) this.proc?.write(CONPTY_REPLY);
 		const query = findKeyboardQuery(this.queryRest + data);
 		this.queryRest = query.rest;
 		if (query.found && !this.procExited) this.proc?.write(KEYBOARD_REPLY);
@@ -406,6 +428,22 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 		this.failure.dispose();
 	}
 
+	/** The existing file a link without a scheme names, as written or with its `%XX` decoded. */
+	private findFile(name: string): string | undefined {
+		const decoded = name.replace(/(?:%[0-9a-f]{2})+/gi, (bytes) => {
+			try {
+				return decodeURIComponent(bytes);
+			} catch {
+				return bytes; // Not UTF-8, so the name has the percent sign itself.
+			}
+		});
+		for (const n of [name, decoded]) {
+			const file = /^~[\\/]/.test(n) ? path.join(os.homedir(), n.slice(2)) : path.resolve(this.launch.cwd ?? os.homedir(), n);
+			if (fs.existsSync(file)) return file;
+		}
+		return undefined;
+	}
+
 	/** http(s) and mail links open outside; file paths, with a `:line:column` when given, open in the editor. */
 	private async openLink(url: string): Promise<void> {
 		try {
@@ -418,13 +456,13 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 			let column: number | undefined;
 			if (/^file:/i.test(url)) {
 				uri = vscode.Uri.parse(url);
-				const m = /^L?(\d+)(?:[:,C](\d+))?$/i.exec(uri.fragment);
+				const m = /^L?(\d+)(?:[:,C](\d+))?(?:-L?\d+(?:C\d+)?)?$/i.exec(uri.fragment);
 				if (m) [line, column] = [Number(m[1]), m[2] ? Number(m[2]) : undefined];
 				uri = uri.with({ fragment: "" });
 			} else {
 				const loc = splitLocation(url);
-				const file = path.isAbsolute(loc.file) ? loc.file : this.launch.cwd ? path.resolve(this.launch.cwd, loc.file) : undefined;
-				if (!file || !fs.existsSync(file)) {
+				const file = this.findFile(loc.file);
+				if (!file) {
 					this.log.info(`[${this.launch.label}] not opening ${url}: no such file`);
 					return;
 				}

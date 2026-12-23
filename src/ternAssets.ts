@@ -5,12 +5,15 @@ import * as https from "node:https";
 import * as path from "node:path";
 import { pipeline } from "node:stream/promises";
 
-// Tern's web renderer is a 108 MB WebAssembly module, too big for the extension package. It is
+// Tern's web renderer is a 120 MB WebAssembly module, too big for the extension package. It is
 // downloaded on first use from Tern's release server into the extension's global storage and
 // checked against the hashes below, so the webview only ever runs the build pinned here.
 
-/** The Tern web build Tern sessions run. Newer versions on build.stencil.so lack the wasm (checked 2026-12-20). */
-export const TERN_VERSION = "0.9.60";
+/**
+ * The Tern web build Tern sessions run. A version can leave build.stencil.so again, as 0.9.61 did
+ * (checked 2026-12-23), so check that both files of this one are still there before a release.
+ */
+export const TERN_VERSION = "1.0.2";
 const BASE_URL = `https://build.stencil.so/web/tern/${TERN_VERSION}/`;
 
 export interface TernAsset {
@@ -20,8 +23,8 @@ export interface TernAsset {
 }
 
 export const TERN_ASSETS: readonly TernAsset[] = [
-	{ name: "stencil_tern_web.js", size: 127_624, sha256: "ab0afc5d0f5d39828742ba45057cce4c729cc648cd6bac388ba75f8c24751e9c" },
-	{ name: "stencil_tern_web_bg.wasm", size: 108_204_156, sha256: "6c03117183bd2019091b7ce9bc901c2315ed36d4db6d555917b3812032b4504c" },
+	{ name: "stencil_tern_web.js", size: 127_624, sha256: "44f73326c87f6298645b53c18a87f4611c15a68cc551419aca320890e2014fd8" },
+	{ name: "stencil_tern_web_bg.wasm", size: 120_385_293, sha256: "e3486a9bf04a2b127925f1e977856744c42b43ae4114351c46481962a0341dfa" },
 ];
 
 export type AssetState = "ok" | "missing" | "corrupt";

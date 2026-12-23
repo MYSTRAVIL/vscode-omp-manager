@@ -706,9 +706,12 @@ export class SessionTracker implements vscode.Disposable {
 		return rec.ppid === host || rec.launcherPpid === host || entry.launchedAt !== undefined;
 	}
 
-	/** `entry`'s omp is gone and its record is still there: the hook deletes it when omp exits as asked. */
+	/**
+	 * `entry`'s omp is gone and its record is still there: the hook deletes it when omp exits as asked.
+	 * Hooks before 0.12.0 also left it when omp quit before the first prompt, with no session file yet.
+	 */
 	private leftRecord(entry: Tracked): boolean {
-		if (entry.pid === undefined || pidAlive(entry.pid)) return false;
+		if (entry.pid === undefined || pidAlive(entry.pid) || !entry.sessionFile || !fileExists(entry.sessionFile)) return false;
 		try {
 			return JSON.parse(fs.readFileSync(path.join(terminalMapDir(), `${entry.key}.json`), "utf8")).pid === entry.pid;
 		} catch {

@@ -166,19 +166,6 @@ function send(bytes) {
 	});
 }
 
-// A paste without text (a picture): Tern would paste nothing. omp reads the clipboard itself when a
-// bracketed paste arrives empty, as it does from a VS Code terminal.
-window.addEventListener(
-	"paste",
-	(e) => {
-		if (!surface || e.clipboardData?.getData("text/plain")) return;
-		e.preventDefault();
-		e.stopImmediatePropagation();
-		send(new TextEncoder().encode("\x1b[200~\x1b[201~"));
-	},
-	true,
-);
-
 // ---- Renderer ----
 
 /** @param {{ glue: string, wasm: string, theme: string, chords: KeySpec[][], chatWidth: string }} m */

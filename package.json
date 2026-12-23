@@ -2,7 +2,7 @@
   "name": "omp-manager",
   "displayName": "OMP Session Manager",
   "description": "Oh My Pi sidebar: usage limits, session history, one-click resume, and terminal restore across VS Code restarts.",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "publisher": "mystravil",
   "license": "MIT",
   "repository": {
@@ -309,7 +309,7 @@
               "Experimental. Tern's renderer in an editor tab: omp draws its native interface, with Mermaid diagrams, math, diffs and live pages."
             ],
             "default": "terminal",
-            "markdownDescription": "How omp sessions show. `tern` downloads Tern's renderer (about 108 MB) on first use, needs WebGPU, and opens sessions in the editor area only: **Open in Panel** still uses a terminal. Closing a Tern tab ends its omp, and reloading the window restarts it with `--resume`, like a restored terminal."
+            "markdownDescription": "How omp sessions show. `tern` downloads Tern's renderer (about 120 MB) on first use, needs WebGPU, and opens sessions in the editor area only: **Open in Panel** still uses a terminal. Closing a Tern tab ends its omp, and reloading the window restarts it with `--resume`, like a restored terminal."
           },
           "omp.terminalLocation": {
             "type": "string",

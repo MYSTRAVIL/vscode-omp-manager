@@ -7,7 +7,8 @@ import { after, test } from "node:test";
 import { normPath } from "../src/config";
 import { worktreeFolders } from "../src/worktrees";
 
-const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "omp-worktrees-")));
+// Git writes long names; `native` also resolves a short one such as RUNNER~1 in Windows' temp path.
+const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "omp-worktrees-")));
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
 function git(cwd: string, ...args: string[]): void {

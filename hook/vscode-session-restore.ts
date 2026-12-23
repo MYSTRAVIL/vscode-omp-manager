@@ -123,9 +123,10 @@ function exitedDeliberately(sessionFile: string): boolean {
 				// The initial partial line is irrelevant.
 			}
 		}
-	} catch {
-		// Unreadable session: keep the record; VS Code prunes records of dead processes.
-		return false;
+	} catch (err) {
+		// No file: omp ended before the first prompt, so there is nothing to restore. Any other
+		// error keeps the record; VS Code prunes records of dead processes.
+		return (err as NodeJS.ErrnoException).code === "ENOENT";
 	} finally {
 		if (fd !== undefined) fs.closeSync(fd);
 	}

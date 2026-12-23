@@ -103,6 +103,13 @@ test("removes the record on a deliberate exit and keeps it when VS Code closes o
 	assert.equal(record(), undefined);
 });
 
+test("removes the record of an omp that quit before the first prompt, which has no session file yet", () => {
+	publish(session());
+	fs.rmSync(sessionFile, { force: true });
+	emit("session_shutdown");
+	assert.equal(record(), undefined);
+});
+
 test("reads the exit from the file the session moved to", () => {
 	const moved = path.join(path.dirname(sessionFile), "moved.jsonl");
 	publish(session());

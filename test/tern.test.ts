@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { mergeEnv } from "../src/config";
-import { findKeyboardQuery, parseTitles, splitLocation, ternChatWidth } from "../src/tern";
+import { findKeyboardQuery, parseTitles, pasteLineBreaks, splitLocation, ternChatWidth } from "../src/tern";
 import { checkAsset, olderVersion } from "../src/ternAssets";
 
 test("window titles come from OSC 0 and 2 with either terminator, the last one wins", () => {
@@ -31,6 +31,11 @@ test("omp's kitty keyboard query is found once, also when a chunk ends inside it
 	assert.equal(findKeyboardQuery(`${first.rest}u\x1b[c`).found, true);
 });
 
+test("a multi-line paste reaches omp with carriage returns, and only pastes change", () => {
+	assert.equal(pasteLineBreaks("\n\x1b[200~one\ntwo\r\n\n\x1b[201~\n"), "\n\x1b[200~one\rtwo\r\r\x1b[201~\n");
+	assert.equal(pasteLineBreaks("\x1b[200~\x1b[201~"), "\x1b[200~\x1b[201~", "a picture");
+});
+
 test("every omp.tern.chatWidth choice reaches Tern as is, and anything else is Tern's reading column", () => {
 	const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "..", "package.json"), "utf8"));
 	const sections: { properties: Record<string, { enum?: unknown[]; default?: unknown }> }[] = manifest.contributes.configuration;
@@ -46,6 +51,14 @@ test("tool locations keep Windows drive letters and lose their line and column",
 	assert.deepEqual(splitLocation("/home/me/a.ts:7"), { file: "/home/me/a.ts", line: 7, column: undefined });
 	assert.deepEqual(splitLocation("C:\\work"), { file: "C:\\work" });
 	assert.deepEqual(splitLocation("src/a.ts"), { file: "src/a.ts" });
+	assert.deepEqual(splitLocation("src/a.ts:10-20"), { file: "src/a.ts", line: 10, column: undefined });
+});
+
+test("the links of Tern's file chips open at their line", () => {
+	assert.deepEqual(splitLocation("demo.ts#L42"), { file: "demo.ts", line: 42, column: undefined });
+	assert.deepEqual(splitLocation("C:\\work\\a.ts#L42C7"), { file: "C:\\work\\a.ts", line: 42, column: 7 });
+	assert.deepEqual(splitLocation("src/a.ts#L10-L20"), { file: "src/a.ts", line: 10, column: undefined });
+	assert.deepEqual(splitLocation("notes#2.md"), { file: "notes#2.md" });
 });
 
 test("only older Tern versions count as older, so two omp-manager versions do not delete each other's renderer", () => {

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.12.0
+
+- Tern sessions use Tern 1.0.2. The first Tern session after the update downloads it, about 120 MB, and removes the old version.
+- Pasting several lines into a Tern session keeps them apart. Until now they arrived as one line.
+- A click on a file with a line number in a Tern session, such as `demo.ts:42`, opens the file at that line. Until now nothing happened.
+- Tern sessions on Windows start about 3 seconds sooner.
+- A new session that you quit before its first prompt no longer shows "omp stopped unexpectedly". If you copied `out/hook/vscode-session-restore.js` into your omp extensions directory, copy it again.
+
 ## 0.11.0
 
 - Sessions without a title are listed again. Since omp 19.8.6 the sidebar and Resume Session left out most sessions that `omp -p` or another program started, because omp now writes its system prompt ahead of your first prompt. Open sessions always show, also before their first prompt.

@@ -342,7 +342,15 @@ test("an omp that exits with an error says so and offers to resume; other closes
 	messages = [];
 	created[2].exitStatus = { code: undefined, reason: vscode.TerminalExitReason.User };
 	created[2].dispose();
+	// A new session left before its first prompt has no file, and older hooks leave its record.
+	commands.get("omp.newSession")?.();
+	await w.until("a new session is launched", () => created.length === 4);
+	const left = await omp();
+	report(keyOf(created[3]), { pid: left.pid, ppid: host, sessionFile: path.join(path.dirname(file), "unsaved.jsonl"), state: "idle" });
 	await new Promise((resolve) => setTimeout(resolve, 1700));
+	await left.kill();
+	created[3].exitStatus = { code: 0, reason: vscode.TerminalExitReason.User };
+	created[3].dispose();
 	await end({ code: 0, reason: vscode.TerminalExitReason.Process });
 	assert.deepEqual(messages, []);
 });
