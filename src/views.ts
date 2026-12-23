@@ -45,10 +45,21 @@ section.collapsed#sessions .body { display: none; }
 .provider.collapsed .chev { transform: rotate(-90deg); }
 .limit { margin: 0 0 12px; }
 .limit:last-child { margin-bottom: 2px; }
+/* Folded limits stand like the rows of a list. */
+.limit.folded { margin-bottom: 0; }
+.limit.folded .row { padding: 2px 0; margin-bottom: 0; }
+.limit.folded + .limit:not(.folded) { margin-top: 4px; }
 .dim { opacity: .65; }
 /* One line: when it gets narrow the account's name gives way first, then the verdict. */
 .row { display: flex; align-items: baseline; margin-bottom: 5px; white-space: nowrap; }
 .row span, .rows span, .saved span, .reset span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button.row { width: 100%; padding: 0; text-align: left; }
+button.row:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 1px; border-radius: 1px; }
+/* After the label, so labels stay in line with the bars. Its place is always kept, so nothing moves when it shows. */
+.row .chev { visibility: hidden; order: 1; align-self: center; margin: 0 -7px 0 -1px; color: var(--vscode-descriptionForeground); }
+.row .note, .row .can, .row .percent { order: 2; }
+.row:hover .chev, .row:focus-visible .chev, .folded .chev { visibility: visible; }
+.folded .chev { transform: rotate(-90deg); }
 .row .what { flex: none; max-width: 60%; }
 .row .who { flex-shrink: 1000000; font-size: 11px; margin-left: 8px; }
 .row .note { font-size: 11px; margin-left: auto; padding-left: 8px; }
@@ -88,7 +99,8 @@ section.collapsed#sessions .body { display: none; }
 .saved .expires { text-align: right; }
 /* Below 280px of content the countdown goes, then the small bars and the word "expires". */
 @media (max-width: 275px) { .rows.both .in { display: none; } }
-@media (max-width: 229px) { .row .who, .acct .bar, .saved .wide { display: none; } .acct .percent { grid-column: 3; } .acct .at { grid-column: 5; } .acct .name { grid-column: 1 / 3; } }
+@media (max-width: 249px) { .row .who { display: none; } }
+@media (max-width: 229px) { .acct .bar, .saved .wide { display: none; } .acct .percent { grid-column: 3; } .acct .at { grid-column: 5; } .acct .name { grid-column: 1 / 3; } }
 
 .new { display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 4px; margin: 4px 0 8px; border-radius: 4px; text-align: left; }
 .new:hover, .item:hover { background: var(--vscode-list-hoverBackground); }
@@ -196,7 +208,7 @@ function span(cls, text) { return text === undefined ? "" : '<span class="' + cl
 function tip(text) { return text === undefined ? "" : ' title="' + esc(text) + '"'; }
 // A collapsible heading. A collapsed one still shows its highest usage.
 function headingHtml(g, collapsed) {
-	return '<button class="provider' + (collapsed ? " collapsed" : "") + '" data-provider="' + esc(g.key) + '" aria-expanded="' + !collapsed + '">' + CHEVRON
+	return '<button class="provider' + (collapsed ? " collapsed" : "") + '" data-fold="providers" data-key="' + esc(g.key) + '" aria-expanded="' + !collapsed + '">' + CHEVRON
 		+ (g.inUse ? '<span class="dot on" title="In use"></span>' : "") + span("name", g.name) + (collapsed ? span("count", g.top) : "") + '</button>';
 }
 function barHtml(m) {
@@ -211,11 +223,14 @@ function accountHtml(a) {
 function limitHtml(l) {
 	const under = span("", l.state === undefined ? l.countdown : l.state) + span("at", l.clock);
 	const both = l.rows.some(a => a.countdown !== undefined && a.clock !== undefined);
-	return '<div class="limit"><div' + (l.dim ? ' class="dim"' : "") + tip(l.tip) + '><div class="row">' + span("what", l.label) + span("who muted", l.account)
-		+ '<span class="note ' + (l.tone === "normal" ? "muted" : l.tone) + '">' + (l.note === undefined ? "" : esc(l.note)) + '</span>'
+	const folded = l.key !== undefined && !!state.limits[l.key];
+	const note = folded ? l.foldedNote : l.note;
+	return '<div class="limit' + (folded ? " folded" : "") + '"><div' + (l.dim ? ' class="dim"' : "") + tip(l.tip) + '>'
+		+ (l.key === undefined ? '<div class="row">' : '<button class="row" data-fold="limits" data-key="' + esc(l.key) + '" aria-expanded="' + !folded + '">' + CHEVRON) + span("what", l.label) + span("who muted", l.account)
+		+ '<span class="note ' + (l.tone === "normal" || l.note === undefined ? "muted" : l.tone) + '">' + (note === undefined ? "" : esc(note)) + '</span>'
 		+ (l.canReset ? '<span class="can ' + l.tone + '" title="A saved reset would empty this limit">' + RESET + '</span>' : "")
-		+ span("percent", l.percent) + '</div>' + barHtml(l) + (under ? '<div class="reset muted">' + under + '</div>' : "") + '</div>'
-		+ (l.rows.length ? '<div class="rows' + (both ? " both" : "") + '">' + l.rows.map(accountHtml).join("") + '</div>' : "") + '</div>';
+		+ span("percent", l.percent) + (l.key === undefined ? '</div>' : '</button>') + (folded ? '</div></div>' : barHtml(l) + (under ? '<div class="reset muted">' + under + '</div>' : "") + '</div>'
+		+ (l.rows.length ? '<div class="rows' + (both ? " both" : "") + '">' + l.rows.map(accountHtml).join("") + '</div>' : "") + '</div>');
 }
 function savedHtml(resets) {
 	return '<div class="limit saved"><span class="what">Saved resets</span>' + resets.map(r =>
@@ -233,22 +248,22 @@ function renderUsage() {
 		html += headingHtml(g, collapsed);
 		if (!collapsed) html += g.limits.map(limitHtml).join("") + (g.resets.length ? savedHtml(g.resets) : "");
 	}
-	// A redraw comes at least once a minute; keep keyboard focus on the same heading.
-	const active = document.activeElement;
-	const focused = active && active.dataset ? active.dataset.provider : undefined;
+	// A redraw comes at least once a minute; keep keyboard focus on the same heading or limit.
+	const { fold, key } = document.activeElement && document.activeElement.dataset || {};
 	usageBody.innerHTML = html;
-	if (focused !== undefined) for (const h of usageBody.querySelectorAll(".provider")) if (h.dataset.provider === focused) h.focus({ preventScroll: true });
+	if (fold) for (const h of usageBody.querySelectorAll("[data-fold]")) if (h.dataset.fold === fold && h.dataset.key === key) h.focus({ preventScroll: true });
 }
-// Collapsed headings by key: two accounts can share a heading.
+// Collapsed headings and folded limits by key: two accounts can share a heading.
 state.providers = state.providers || {};
+state.limits = state.limits || {};
 usageBody.addEventListener("click", e => {
 	const link = e.target.closest("[data-setting]");
 	if (link) { vscode.postMessage({ type: "setting", id: link.dataset.setting }); return; }
-	const head = e.target.closest(".provider");
+	const head = e.target.closest("[data-fold]");
 	if (!head) return;
-	const key = head.dataset.provider;
-	if (state.providers[key]) delete state.providers[key];
-	else state.providers[key] = true;
+	const key = head.dataset.key, collapsed = state[head.dataset.fold];
+	if (collapsed[key]) delete collapsed[key];
+	else collapsed[key] = true;
 	vscode.setState(state);
 	renderUsage();
 });

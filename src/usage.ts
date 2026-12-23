@@ -84,11 +84,15 @@ export interface DrawnRow extends DrawnMeter {
 }
 
 export interface DrawnLimit extends DrawnMeter {
+	/** Fold state key. A limit without one does not fold. */
+	key?: string;
 	label: string;
 	/** Whose limit it is, when the heading does not say. */
 	account?: string;
 	/** The verdict or the pace. */
 	note?: string;
+	/** What stands there when the limit is folded: the verdict, else the state whose line is hidden. */
+	foldedNote?: string;
 	/** A saved reset would help here. */
 	canReset: boolean;
 	rows: DrawnRow[];
@@ -162,12 +166,14 @@ export function usageGroups(views: readonly ProviderView[], now: number, options
 			limits: p.limits.map(({ label, total, accounts }) => {
 				const only = accounts.length === 1 ? accounts[0] : undefined;
 				return {
-					...draw(total, only?.age, "Resets in "),
+					...draw(total, total.age, "Resets in "),
 					// The rows say when each account resets.
 					...(only ? {} : { countdown: undefined, clock: undefined, state: undefined }),
+					key: `${p.provider}:${label}`,
 					label,
 					account: only && p.accounts.length > 1 ? only.account : undefined,
 					note: verdictText(total, options.showPace),
+					foldedNote: verdictText(total, options.showPace) ?? stateText(total, total.age),
 					tip: pace(total),
 					canReset: canReset(total),
 					rows: only ? [] : accounts.map((a) => ({ ...draw(a, a.age, ""), tip: pace(a), account: a.account, inUse: a.inUse })),
@@ -202,7 +208,7 @@ export function usageGroups(views: readonly ProviderView[], now: number, options
 			inUse: false,
 			top: topPercent(shared.map((l) => l.total)),
 			limits: shared.map(({ label, total, accounts: members }) =>
-				limit(total, members.length < accounts.length ? `${label} (${members.length} accounts)` : label, undefined, "Next reset in "),
+				limit(total, members.length < accounts.length ? `${label} (${members.length} accounts)` : label, total.age, "Next reset in "),
 			),
 			resets: [],
 		};

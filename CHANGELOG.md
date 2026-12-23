@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.14.0
+
+- Click a limit in the usage view, such as "Fable week", to fold it to one line with its verdict and percent. Click again to open it. Folded limits are remembered.
+- When the readings of all accounts of a limit are old, its total in the `accounts` layout and in the status bar tooltip says how old, and "reset due" once every account is past its reset. Until now it showed no time.
+
 ## 0.13.0
 
 - The usage view lists each limit once, such as "Week", with a meter for all accounts of the provider and a compact row for each account under it: its usage, the time until its reset and the reset's local time. The old view, one section per account, is still there: set `omp.usage.layout` to `accounts`.

@@ -47,7 +47,7 @@ test("workspaceSessions leaves out sessions whose first prompt matches hidePromp
 });
 
 /** The sidebar's own page script on just enough of a page: its elements by id, their listeners, and what it draws. */
-function openPage() {
+function openPage(saved?: unknown) {
 	const none = { event: () => ({ dispose() {} }) }.event;
 	Object.assign(vscode.workspace, { onDidChangeWorkspaceFolders: none });
 	const provider = new OmpViewProvider(
@@ -98,11 +98,12 @@ function openPage() {
 	}
 	const window = target();
 	const posted: unknown[] = [];
-	const api = { getState: () => undefined, setState() {}, postMessage: (m: unknown) => void posted.push(m) };
+	let state = saved;
+	const api = { getState: () => state, setState: (next: unknown) => void (state = structuredClone(next)), postMessage: (m: unknown) => void posted.push(m) };
 	const document = { getElementById: byId, querySelectorAll: () => [], activeElement: null };
 	new Function("window", "document", "acquireVsCodeApi", "setInterval", script)(window, document, () => api, () => 0);
 	const send = (data: unknown) => window.fire("message", { data });
-	return { list: byId("list"), usage: byId("usage-body"), window, posted, send };
+	return { list: byId("list"), usage: byId("usage-body"), window, posted, send, state: () => state };
 }
 const row = (title: string) => ({ file: `/s/${title}.jsonl`, id: title, title, detail: "", time: 0, cwd: "/", state: "working" });
 
@@ -138,14 +139,44 @@ test("the notice that omp is missing opens its setting", () => {
 	assert.deepEqual(posted.at(-1), { type: "setting", id: "omp.executable" });
 });
 
+/** A click on the usage heading or limit with this key. */
+const clickOn = (fold: string, key: string) => ({ target: { closest: (selector: string) => (selector === "[data-fold]" ? { dataset: { fold, key } } : null) } });
+
+test("a click on a limit's line folds it to that line, the next page keeps it folded, and a click opens it again", () => {
+	const limit = { used: 38, tone: "warn", dim: false, note: "runs out in 16h", foldedNote: "runs out in 16h", canReset: true, countdown: "Resets in 2d", clock: "Fri 4 PM", rows: [] };
+	const week = { ...limit, key: "anthropic:Week", label: "Week", percent: "38%" };
+	const fable = { ...limit, key: "anthropic:Fable week", label: "Fable week", account: "first", percent: "88%" };
+	const message = { type: "usage", groups: [{ key: "anthropic", name: "Claude", inUse: false, top: "88%", limits: [week, fable], resets: [] }] };
+	/** How many limits show their label, and how many their bar and their reset. */
+	const shown = (html = "") => [/Fable week.*first.*runs out in 16h.*would empty.*88%/s.test(html), html.split('class="bar"').length - 1, html.split("Resets in 2d").length - 1];
+	const page = openPage();
+	page.send(message);
+	assert.deepEqual(shown(page.usage.draws.at(-1)), [true, 2, 2]);
+	page.usage.fire("click", clickOn("limits", "anthropic:Fable week"));
+	assert.deepEqual(shown(page.usage.draws.at(-1)), [true, 1, 1]);
+	assert.match(page.usage.draws.at(-1) ?? "", /data-key="anthropic:Fable week" aria-expanded="false"/);
+	assert.match(page.usage.draws.at(-1) ?? "", /data-key="anthropic:Week" aria-expanded="true"/);
+	const next = openPage(page.state());
+	next.send(message);
+	assert.deepEqual(shown(next.usage.draws.at(-1)), [true, 1, 1]);
+	next.usage.fire("click", clickOn("limits", "anthropic:Fable week"));
+	assert.deepEqual(shown(next.usage.draws.at(-1)), [true, 2, 2]);
+});
+
+test("a folded limit without a verdict shows its state in muted text, whatever the color of its meter", () => {
+	const limit = { key: "k", label: "Week", used: 90, percent: "90%", tone: "warn", dim: true, foldedNote: "40m old", state: "40m old", canReset: false, rows: [] };
+	const page = openPage({ collapsed: {}, limits: { k: true } });
+	page.send({ type: "usage", groups: [{ key: "anthropic", name: "Claude", inUse: false, top: "90%", limits: [limit], resets: [] }] });
+	assert.match(page.usage.draws.at(-1) ?? "", /<span class="note muted">40m old<\/span>/);
+});
+
 test("a click on a usage heading collapses it to its highest percent, and names show as text", () => {
 	const { usage, send } = openPage();
 	const limit = { label: "Week", used: 38, percent: "38%", tone: "normal", dim: false, canReset: false, rows: [] };
 	send({ type: "usage", groups: [{ key: "anthropic:a", name: "Claude <b>", inUse: false, top: "71%", limits: [limit], resets: [] }] });
 	assert.match(usage.draws.at(-1) ?? "", /Claude &lt;b&gt;.*Week.*38%/s);
 	assert.doesNotMatch(usage.draws.at(-1) ?? "", /71%/);
-	const heading = { dataset: { provider: "anthropic:a" } };
-	usage.fire("click", { target: { closest: (selector: string) => (selector === ".provider" ? heading : null) } });
+	usage.fire("click", clickOn("providers", "anthropic:a"));
 	assert.match(usage.draws.at(-1) ?? "", /71%/);
 	assert.doesNotMatch(usage.draws.at(-1) ?? "", /Week/);
 });

@@ -2,7 +2,7 @@
   "name": "omp-manager",
   "displayName": "OMP Session Manager",
   "description": "Oh My Pi sidebar: usage limits, session history, one-click resume, and terminal restore across VS Code restarts.",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "publisher": "mystravil",
   "license": "MIT",
   "repository": {
@@ -606,6 +606,6 @@
     "typescript": "^5.6.0"
   },
   "dependencies": {
-    "@mystravil/omp-usage": "0.3.0"
+    "@mystravil/omp-usage": "0.3.2"
   }
 }

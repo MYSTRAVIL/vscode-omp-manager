@@ -98,6 +98,30 @@ test("accounts layout: the totals of what two accounts share, then each account 
 	assert.deepEqual(two.resets.map((r) => [r.account, r.clears]), [[undefined, "Week"], [undefined, "Week"]]);
 });
 
+test("limits fold under a key of their own in the limits layout, and not at all in the accounts layout", () => {
+	const keys = (layout: string) => groups(facts(first, second), { layout }).flatMap((g) => g.limits.map((l) => l.key));
+	assert.deepEqual(keys("limits"), ["anthropic:5 hours", "anthropic:Week"]);
+	assert.ok(keys("accounts").every((key) => key === undefined));
+});
+
+test("a folded limit says its verdict, or else that the reading is old or past its reset", () => {
+	const notes = (...reports: unknown[]) => groups(facts(...reports))[0].limits.map((l) => l.foldedNote);
+	assert.deepEqual(notes(first, second), ["used up", "lasts"]);
+	assert.deepEqual(notes(report("first", [limit("week", 0.9, NOW + DAY)], { fetchedAt: NOW - 40 * 60_000 })), ["40m old"]);
+	assert.deepEqual(notes(report("first", [limit("week", 0.9, NOW - HOUR)]), report("second", [limit("week", 0.2, NOW - HOUR)])), ["reset due"]);
+	const old = (name: string, minutes: number) => report(name, [limit("week", 0.2, NOW + DAY)], { fetchedAt: NOW - minutes * 60_000 });
+	assert.deepEqual(notes(old("first", 90), old("second", 40)), ["40m old"]);
+	// Without pace, "lasts" stays away here too.
+	assert.deepEqual(groups(facts(first), { showPace: false })[0].limits.map((l) => l.foldedNote), ["used up", undefined]);
+});
+
+test("accounts layout: totals of only old readings say their age, and past every reset that it is due", () => {
+	const [old] = groups(facts(...["first", "second"].map((name) => report(name, [limit("week", 0.2, NOW + DAY)], { fetchedAt: NOW - 40 * 60_000 }))), { layout: "accounts" });
+	assert.deepEqual([old.name, old.limits[0].dim, old.limits[0].state, old.limits[0].countdown], ["Claude, 2 accounts", true, "40m old", undefined]);
+	const [due] = groups(facts(...["first", "second"].map((name) => report(name, [limit("week", 0.2, NOW - HOUR)]))), { layout: "accounts" });
+	assert.deepEqual([due.limits[0].percent, due.limits[0].state], ["–", "reset due"]);
+});
+
 test("accounts layout: one account has no totals", () => {
 	assert.deepEqual(groups(facts(first), { layout: "accounts" }).map((g) => g.name), ["Claude Max 20x"]);
 });
@@ -320,6 +344,17 @@ test("an old reading and one from before the reset do not warn", () => {
 			report("second", [limit("week", 0.9, now - 60_000)], { fetchedAt: now }),
 		);
 		assert.deepEqual(m.shown, []);
+	} finally {
+		m.dispose();
+	}
+});
+
+test("the tooltip gives the age of totals whose readings are all old", () => {
+	const now = Date.now();
+	const m = monitored({ statusBar: true, notifyOnWarn: false });
+	try {
+		m.read(...["first", "second"].map((name) => report(name, [limit("week", 0.2, now + DAY)], { fetchedAt: now - 39.5 * 60_000 })));
+		assert.equal(m.item.tooltip?.split("\n")[0], "Claude, 2 accounts Week: 20%, 40m old");
 	} finally {
 		m.dispose();
 	}

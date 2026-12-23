@@ -75,7 +75,7 @@ export class UsageMonitor implements vscode.Disposable {
 		const lines: string[] = [];
 		for (const p of providerViews(snapshot.facts, now)) {
 			for (const { label, total, accounts } of p.limits) {
-				if (accounts.length > 1) lines.push(line(`${p.name}, ${accounts.length} accounts`, { label, ...total }, undefined, "next reset"));
+				if (accounts.length > 1) lines.push(line(`${p.name}, ${accounts.length} accounts`, { label, ...total }, total.age, "next reset"));
 			}
 			for (const account of p.accounts) {
 				for (const limit of account.limits) {
