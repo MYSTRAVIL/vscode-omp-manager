@@ -2,9 +2,9 @@
 
 A VS Code sidebar for [Oh My Pi](https://github.com/can1357/oh-my-pi) (`omp`), the terminal coding agent.
 
-<img src="media/screenshot.png" alt="The OMP sidebar: usage meters for Claude and Codex, and the session list grouped by Open, Today, and Yesterday" width="340">
+<img src="media/screenshot.png" alt="The OMP sidebar: usage meters for Claude and Codex with a row for each Claude account and the saved resets, and the session list grouped by Open, Today, and Yesterday" width="340">
 
-- **Usage limits.** Shows the output of `omp usage` per provider, with a countdown and the local reset time. With two or more accounts of one provider, a pooled meter shows their combined usage and pace. Optional status bar item and a warning when a limit gets close.
+- **Usage limits.** Shows the output of `omp usage`: a meter for each limit, whether it lasts until its reset or when it runs out, and the time of the reset. With two or more accounts of one provider, the meter counts them together and each account has a row under it; the dot marks the account in use. Lists your saved resets and when they expire. Optional status bar item and a warning when a limit gets close.
 - **Session history.** Lists your omp sessions for the current workspace, or all of them, grouped by date or folder. Groups collapse, and a folder group's `+` starts a new session there. Click a session to resume it.
 - **Tern sessions (experimental).** Opt in, and omp draws its native interface in an editor tab with [Tern](https://github.com/stencil-hq/tern)'s renderer: Mermaid diagrams, math, diffs and live pages instead of terminal text. See [Tern sessions](#tern-sessions-experimental).
 - **Live status.** Each open session shows whether it is idle, working, or waiting on your answer. Notifies you, in VS Code or through the OS, when a background session finishes or asks a question.
@@ -88,13 +88,14 @@ On macOS, use `Cmd` instead of `Ctrl`.
 | Setting | Default | Description |
 | --- | --- | --- |
 | `omp.usage.refreshMinutes` | `5` | Refresh interval while the sidebar or status bar item shows usage. |
-| `omp.usage.warnPercent` | `80` | Percent at which a meter turns to the warning color. |
+| `omp.usage.layout` | `limits` | What the view lists first: `limits`, one meter per limit with a row for each account, or `accounts`, one section per account with all its limits. |
+| `omp.usage.warnPercent` | `80` | Percent at which a meter turns to the warning color. A limit that will run out before its reset turns to it sooner. |
 | `omp.usage.providers` | `[]` | Providers to show. Empty shows all. |
-| `omp.usage.resetDisplay` | `both` | Show the reset as a `countdown`, the local `time`, or `both`. |
-| `omp.usage.showPace` | `true` | Mark the even-pace point on each meter and show how far under or over pace usage is. |
-| `omp.usage.accountNames` | `{}` | Your own names for accounts, keyed by the email `omp usage` lists, such as `{ "me@example.com": "work" }`. A named account heads its meters as "Claude work" instead of by its plan. Two unnamed accounts on the same plan go by the part of their email before the @. |
+| `omp.usage.resetDisplay` | `both` | Show the reset as a `countdown`, the local `time`, or `both`. A narrow sidebar leaves the countdown out of the account rows. |
+| `omp.usage.showPace` | `true` | Mark the even-pace point on each meter and say whether usage lasts until the reset. Off, only a limit that runs out or is used up says so. |
+| `omp.usage.accountNames` | `{}` | Your own names for accounts, keyed by the email `omp usage` lists, such as `{ "me@example.com": "work" }`. Without a name, an account goes by its plan, and by the part of its email before the @ when two accounts share a plan. Names can also be in `usage-names.json` in omp's agent directory (`~/.omp/agent`), in the same form; this setting wins. |
 | `omp.usage.statusBar` | `false` | Show the most-used limit in the status bar. |
-| `omp.usage.notifyOnWarn` | `true` | Notify once per reset window when a limit reaches the warn percent. |
+| `omp.usage.notifyOnWarn` | `true` | Notify once per reset window when a limit reaches the warn percent. Readings older than 15 minutes do not notify. |
 
 ### Sessions
 
@@ -125,13 +126,6 @@ npm install
 npm run watch   # compile on change; press F5 in VS Code to launch an Extension Development Host
 npm test        # unit tests with a vscode stub
 ```
-
-## Releasing
-
-1. Add a `## <version>` section to `CHANGELOG.md`.
-2. Run `npm version patch` (or `minor`, `major`). It bumps `package.json`, commits, and tags `v<version>`.
-3. Run `git push --follow-tags`. The Release workflow tests, packages, and publishes a GitHub release with the `.vsix` and the changelog section as notes.
-4. Download the `.vsix` from the release. On the publisher page, <https://marketplace.visualstudio.com/manage/publishers/MYSTRAVIL>, open the extension's **...** menu, choose **Update**, and upload it.
 
 ## License
 

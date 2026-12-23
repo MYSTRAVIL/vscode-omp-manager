@@ -132,10 +132,22 @@ test("an empty list says whether other folders have sessions", () => {
 
 test("the notice that omp is missing opens its setting", () => {
 	const { usage, posted, send } = openPage();
-	send({ type: "usage", snapshot: { providers: [], fetchedAt: 0, error: "omp was not found.", missing: true }, pools: [] });
+	send({ type: "usage", groups: [], error: "omp was not found.", missing: true });
 	assert.match(usage.draws.at(-1) ?? "", /data-setting="omp\.executable"/);
 	usage.fire("click", { target: { closest: () => ({ dataset: { setting: "omp.executable" } }) } });
 	assert.deepEqual(posted.at(-1), { type: "setting", id: "omp.executable" });
+});
+
+test("a click on a usage heading collapses it to its highest percent, and names show as text", () => {
+	const { usage, send } = openPage();
+	const limit = { label: "Week", used: 38, percent: "38%", tone: "normal", dim: false, canReset: false, rows: [] };
+	send({ type: "usage", groups: [{ key: "anthropic:a", name: "Claude <b>", inUse: false, top: "71%", limits: [limit], resets: [] }] });
+	assert.match(usage.draws.at(-1) ?? "", /Claude &lt;b&gt;.*Week.*38%/s);
+	assert.doesNotMatch(usage.draws.at(-1) ?? "", /71%/);
+	const heading = { dataset: { provider: "anthropic:a" } };
+	usage.fire("click", { target: { closest: (selector: string) => (selector === ".provider" ? heading : null) } });
+	assert.match(usage.draws.at(-1) ?? "", /71%/);
+	assert.doesNotMatch(usage.draws.at(-1) ?? "", /Week/);
 });
 
 test("an open session without a prompt is listed, a closed one only with showEmpty", async () => {

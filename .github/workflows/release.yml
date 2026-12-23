@@ -1,8 +1,7 @@
 name: Release
 
-# Push a v* tag (`npm version patch|minor|major` then `git push --follow-tags`).
-# Builds the vsix and attaches it to a GitHub Release. Uploading it to the
-# Marketplace stays manual.
+# Runs on a pushed v* tag. Builds the vsix and attaches it to a GitHub Release.
+# Uploading it to the Marketplace stays manual.
 on:
   push:
     tags: ["v*"]

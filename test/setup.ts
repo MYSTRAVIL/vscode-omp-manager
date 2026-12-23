@@ -22,6 +22,10 @@ const stub = {
 		getConfiguration: () => ({ get: <V>(_key: string, fallback?: V) => fallback }),
 		onDidChangeConfiguration: () => ({ dispose() {} }),
 	},
+	env: { language: "en" },
+	ThemeColor: class {
+		constructor(readonly id: string) {}
+	},
 	// Tests replace executeCommand to record the commands run.
 	commands: { executeCommand: async (_command: string): Promise<unknown> => undefined },
 	StatusBarAlignment: { Left: 1, Right: 2 },

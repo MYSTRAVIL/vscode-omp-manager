@@ -2,7 +2,7 @@
   "name": "omp-manager",
   "displayName": "OMP Session Manager",
   "description": "Oh My Pi sidebar: usage limits, session history, one-click resume, and terminal restore across VS Code restarts.",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "publisher": "mystravil",
   "license": "MIT",
   "repository": {
@@ -418,7 +418,20 @@
             "default": 80,
             "minimum": 1,
             "maximum": 100,
-            "description": "Usage percent at which a meter turns to the warning color."
+            "description": "Usage percent at which a meter turns to the warning color. A limit that will run out before its reset turns to it sooner."
+          },
+          "omp.usage.layout": {
+            "type": "string",
+            "enum": [
+              "limits",
+              "accounts"
+            ],
+            "enumDescriptions": [
+              "One meter per limit, with a row for each account under it.",
+              "One section per account with all its limits, under a section with the totals."
+            ],
+            "default": "limits",
+            "description": "What the usage view lists first."
           },
           "omp.usage.providers": {
             "type": "array",
@@ -428,7 +441,8 @@
                 "anthropic",
                 "openai-codex",
                 "openai",
-                "google-gemini-cli"
+                "google-gemini-cli",
+                "stencil"
               ]
             },
             "uniqueItems": true,
@@ -453,7 +467,7 @@
           "omp.usage.showPace": {
             "type": "boolean",
             "default": true,
-            "description": "Mark where each meter would be at an even pace through its window, and show how far under or over that pace usage is."
+            "description": "Mark where each meter would be at an even pace through its window, and say whether usage lasts until the reset. Off, only a limit that runs out before its reset or is used up says so."
           },
           "omp.usage.accountNames": {
             "type": "object",
@@ -461,7 +475,7 @@
               "type": "string"
             },
             "default": {},
-            "markdownDescription": "Your own names for accounts, keyed by the email that `omp usage` lists for each one, such as `{ \"me@example.com\": \"work\" }`. A named account heads its meters as \"Claude work\" instead of by its plan. Two unnamed accounts on the same plan go by the part of their email before the @."
+            "markdownDescription": "Your own names for accounts, keyed by the email that `omp usage` lists for each one, such as `{ \"me@example.com\": \"work\" }`. Without a name, an account goes by its plan, and by the part of its email before the @ when two accounts share a plan. A name here wins over one in the `usage-names.json` file in omp's agent directory."
           },
           "omp.usage.statusBar": {
             "type": "boolean",
@@ -582,7 +596,7 @@
     "test": "tsc -p tsconfig.test.json && node --test --require ./out-test/test/setup.js \"out-test/test/*.test.js\"",
     "build:hook": "bun build hook/vscode-session-restore.ts --target bun --format esm --external \"@oh-my-pi/*\" --outfile out/hook/vscode-session-restore.js",
     "vscode:prepublish": "npm run compile && npm run build:hook",
-    "package": "vsce package --no-dependencies"
+    "package": "vsce package"
   },
   "devDependencies": {
     "@mystravil/omp-session-core": "0.1.6",
@@ -590,5 +604,8 @@
     "@types/vscode": "^1.90.0",
     "@vscode/vsce": "^3.2.0",
     "typescript": "^5.6.0"
+  },
+  "dependencies": {
+    "@mystravil/omp-usage": "0.3.0"
   }
 }

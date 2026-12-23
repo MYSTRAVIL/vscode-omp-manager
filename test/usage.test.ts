@@ -2,199 +2,217 @@ import assert = require("node:assert/strict");
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
+import { type AccountFact, parseUsage } from "@mystravil/omp-usage";
 import * as vscode from "vscode";
-import {
-	paceHeadroom,
-	parseUsage,
-	poolHeadroom,
-	type UsageProvider,
-	UsageService,
-	type UsageSnapshot,
-	usagePools,
-} from "../src/usage";
+import { providerViews, UsageService, type UsageSnapshot, usageGroups } from "../src/usage";
 import { UsageMonitor } from "../src/usageMonitor";
 
-/**
- * An omp pass account's report in the shape omp 19.8.6 gives it (`packages/ai/src/usage/stencil.ts`
- * `parseStencilUsageBody`, plan name from its tests): both limits are labelled "omp pass".
- */
-function stencilReport(account: string, used5h: number, usedWeekly: number, now = 1_900_000_000_000) {
-	const limit = (id: string, label: string, durationMs: number, used: number, resetsAt: number) => ({
-		id: `stencil:${id}`,
-		label: "omp pass",
-		scope: { provider: "stencil", windowId: id, shared: true },
-		window: { id, label, durationMs, resetsAt },
-		amount: { used: used * 100, limit: 100, remaining: 100 - used * 100, usedFraction: used, remainingFraction: 1 - used, unit: "percent" },
-		status: used >= 0.9 ? "warning" : "ok",
-	});
+const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
+// A Wednesday, 4 PM local time.
+const NOW = new Date(2026, 11, 23, 16, 0).getTime();
+
+const LIMITS = {
+	hours: { id: "anthropic:5h", label: "Claude 5 Hour", window: { id: "5h", label: "5 Hour", durationMs: 5 * HOUR } },
+	week: { id: "anthropic:7d", label: "Claude 7 Day", window: { id: "7d", label: "7 Day", durationMs: 7 * DAY } },
+	fable: { id: "anthropic:7d:fable", label: "Claude 7 Day (Fable)", window: { id: "7d", label: "7 Day", durationMs: 7 * DAY } },
+};
+function limit(kind: keyof typeof LIMITS, used: number, resetsAt: number) {
+	const { window, ...rest } = LIMITS[kind];
+	return { ...rest, window: { ...window, resetsAt }, amount: { usedFraction: used, unit: "percent" }, status: used >= 1 ? "exhausted" : "ok" };
+}
+/** A Claude account's report in the shape of `omp usage --json`. */
+function report(name: string, limits: unknown[], more: { fetchedAt?: number; headersUpdatedAt?: number; resets?: unknown[] } = {}) {
 	return {
-		provider: "stencil",
-		fetchedAt: now,
-		limits: [limit("5h", "5 Hour", 18_000_000, used5h, now + 3_600_000), limit("7d", "Weekly", 604_800_000, usedWeekly, now + 259_200_000)],
-		metadata: {
-			endpoint: "https://api.stencil.so/v1/usage",
-			pollAfterMs: 15_000,
-			workspaceId: "wrk_test",
-			subscriptionPlan: "omp pass Pro",
-			planStatus: "active",
-			accountId: account,
-			email: `${account}@example.com`,
-		},
+		provider: "anthropic",
+		fetchedAt: more.fetchedAt ?? NOW,
+		limits,
+		metadata: { accountId: `id-${name}`, email: `${name}@example.com`, subscriptionPlan: "Max 20x", headersUpdatedAt: more.headersUpdatedAt },
+		...(more.resets ? { resetCredits: { credits: more.resets } } : {}),
 	};
 }
+const usageJson = (...reports: unknown[]) => JSON.stringify({ reports });
+const facts = (...reports: unknown[]) => parseUsage(usageJson(...reports));
 
-test("reads used fraction, reset time, and status per limit, grouped by provider", () => {
-	const providers = parseUsage(
-		JSON.stringify({
-			reports: [
-				{
-					provider: "anthropic",
-					limits: [
-						{ label: "Claude 5 Hour", window: { resetsAt: 1700000000000, durationMs: 18000000 }, amount: { usedFraction: 0.624 }, status: "ok" },
-						{ window: { label: "Weekly" }, amount: { used: 30, limit: 40 } },
-					],
-				},
-				{ provider: "some-new-provider", limits: [{ label: "Daily", amount: { usedFraction: 0.1 } }] },
-			],
+const DEFAULTS = { layout: "limits", showPace: true, resetDisplay: "both" };
+const groups = (accounts: AccountFact[], options: Partial<typeof DEFAULTS> = {}) => usageGroups(providerViews(accounts, NOW), NOW, { ...DEFAULTS, ...options });
+/** ICU puts a narrow no-break space before AM and PM. */
+const plain = (value: string | undefined) => value?.replace(/\s/g, " ");
+
+const getConfiguration = vscode.workspace.getConfiguration;
+after(() => void Object.assign(vscode.workspace, { getConfiguration }));
+/** Settings by their key under `section`. */
+function configure(section: string, settings: Record<string, unknown>): void {
+	Object.assign(vscode.workspace, {
+		getConfiguration: (asked: string) => ({
+			get: <V>(key: string, fallback?: V) => (asked === section && key in settings ? settings[key] : fallback),
 		}),
-	);
-	assert.deepEqual(providers, [
-		{
-			id: "anthropic",
-			key: "anthropic:0",
-			name: "Claude",
-			limits: [
-				// The provider name prefix is dropped under its own heading.
-				{ label: "5 Hour", usedPercent: 62, resetsAt: 1700000000000, windowMs: 18000000, status: "ok" },
-				{ label: "Weekly", usedPercent: 75, resetsAt: undefined, windowMs: undefined, status: "ok" },
-			],
-		},
-		{
-			id: "some-new-provider",
-			key: "some-new-provider:1",
-			name: "some-new-provider",
-			limits: [{ label: "Daily", usedPercent: 10, resetsAt: undefined, windowMs: undefined, status: "ok" }],
-		},
-	]);
-});
-
-test("heads a Claude account with its plan from omp 19's report metadata", () => {
-	// Shape of a real `omp usage --json --redact` report on omp 19.0.1.
-	const report = {
-		provider: "anthropic",
-		metadata: { email: "my*", credentialId: 7, subscriptionPlan: "Max 20x" },
-		limits: [
-			{
-				id: "anthropic:7d",
-				label: "Claude 7 Day",
-				window: { id: "7d", label: "7 Day", durationMs: 604800000, resetsAt: 1795161600000 },
-				amount: { used: 96, limit: 100, usedFraction: 0.96, unit: "percent" },
-				status: "warning",
-			},
-		],
-	};
-	const [withPlan, blankPlan, noMetadata] = parseUsage(
-		JSON.stringify({
-			reports: [report, { ...report, metadata: { subscriptionPlan: " " } }, { provider: "anthropic", limits: report.limits }],
-		}),
-	);
-	assert.equal(withPlan.name, "Claude Max 20x");
-	assert.deepEqual(withPlan.limits[0], { label: "7 Day", usedPercent: 96, resetsAt: 1795161600000, windowMs: 604800000, status: "warning" });
-	assert.equal(blankPlan.name, "Claude");
-	assert.equal(noMetadata.name, "Claude");
-	assert.equal(noMetadata.limits[0].label, "7 Day");
-});
-
-test("tells two accounts on one plan apart: own key, then a name from settings or the email's", () => {
-	// Metadata of two real `omp usage --json` reports on omp 19.4.6, emails replaced.
-	const account = (accountId: string, email: string, credentialId: number) => ({
-		provider: "anthropic",
-		metadata: { accountId, email, orgId: "org", subscriptionPlan: "Max 20x", credentialId },
-		limits: [{ label: "Claude 7 Day", window: { durationMs: 604800000, resetsAt: 1795161600000 }, amount: { usedFraction: 0.44 } }],
 	});
-	const stdout = JSON.stringify({ reports: [account("id-a", "Alice@example.com", 7), account("id-b", "bob@example.org", 8)] });
-	const heads = (names?: Record<string, string>) => parseUsage(stdout, names).map((p) => [p.key, p.name]);
-	assert.deepEqual(heads(), [
-		["anthropic:id-a", "Claude Alice"],
-		["anthropic:id-b", "Claude bob"],
-	]);
-	// The email matches in any case; the other account no longer reads alike, so it keeps its plan.
-	assert.deepEqual(heads({ "alice@example.com": "first" }), [
-		["anthropic:id-a", "Claude first"],
-		["anthropic:id-b", "Claude Max 20x"],
-	]);
-	assert.deepEqual(heads({ "alice@example.com": "first", "id-b": "second" }), [
-		["anthropic:id-a", "Claude first"],
-		["anthropic:id-b", "Claude second"],
-	]);
+}
+
+const first = report("first", [limit("hours", 1, NOW + 2 * HOUR), limit("week", 0.38, NOW + 2 * DAY)], { headersUpdatedAt: NOW - HOUR / 10 });
+const second = report("second", [limit("week", 0.02, NOW + 4 * DAY)], {
+	resets: [
+		{ clears: ["anthropic:7d"], expiresAt: new Date(NOW + 2 * DAY).toISOString(), remainingCount: 2 },
+		{ clears: ["anthropic:7d"], expiresAt: new Date(NOW + 60 * DAY).toISOString() },
+	],
 });
 
-test("an omp pass account reads 'omp pass Pro' and labels its two limits by window", () => {
-	const [p] = parseUsage(JSON.stringify({ reports: [stencilReport("acct-a", 0.42, 0.93)] }));
-	assert.deepEqual(p, {
-		id: "stencil",
-		key: "stencil:acct-a",
-		name: "omp pass Pro",
-		limits: [
-			{ label: "5 Hour", usedPercent: 42, resetsAt: 1_900_003_600_000, windowMs: 18_000_000, status: "ok" },
-			{ label: "Weekly", usedPercent: 93, resetsAt: 1_900_259_200_000, windowMs: 604_800_000, status: "warning" },
-		],
-	});
-	// A report with one of the two limits still names its window.
-	const one = stencilReport("acct-a", 0.42, 0.93);
-	one.limits = one.limits.slice(1);
-	assert.deepEqual(parseUsage(JSON.stringify({ reports: [one] }))[0].limits.map((l) => l.label), ["Weekly"]);
-	// Two omp pass accounts pool per window.
-	const pools = usagePools(parseUsage(JSON.stringify({ reports: [stencilReport("acct-a", 0.4, 0.9), stencilReport("acct-b", 0.2, 0.5)] })));
+test("limits layout: a limit two accounts have gets a row for each, one account's limit names it and says when it resets", () => {
+	const [claude, ...others] = groups(facts(first, second));
+	assert.deepEqual(others, []);
+	assert.deepEqual([claude.name, claude.top], ["Claude", "100%"]);
+	const [hours, week] = claude.limits;
+	assert.deepEqual([hours.label, hours.account, hours.note, hours.tone, hours.percent, hours.rows], ["5 hours", "first", "used up", "full", "100%", []]);
+	assert.deepEqual([hours.countdown, plain(hours.clock)], ["Resets in 2h", "6 PM"]);
+	assert.deepEqual([week.label, week.account, week.note, week.percent, week.countdown, week.clock], ["Week", undefined, "lasts", "20%", undefined, undefined]);
 	assert.deepEqual(
-		pools.map((pool) => [pool.name, pool.limits.map((l) => [l.label, l.usedPercent])]),
-		[["omp pass, 2 accounts", [["5 Hour", 30], ["Weekly", 70]]]],
-	);
-});
-
-test("clamps percentages to 0-100 and survives a zero limit", () => {
-	const [p] = parseUsage(
-		JSON.stringify({
-			reports: [
-				{
-					provider: "openai-codex",
-					limits: [
-						{ label: "Over", amount: { usedFraction: 1.7 }, status: "exhausted" },
-						{ label: "Under", amount: { usedFraction: -0.2 } },
-						{ label: "Zero", amount: { used: 5, limit: 0 } },
-					],
-				},
-			],
-		}),
-	);
-	assert.deepEqual(
-		p.limits.map((l) => [l.label, l.usedPercent, l.status]),
+		week.rows.map((r) => [r.account, r.inUse, r.percent, r.countdown, plain(r.clock), r.tip]),
 		[
-			["Over", 100, "exhausted"],
-			["Under", 0, "ok"],
-			["Zero", 0, "ok"],
+			["first", true, "38%", "2d", "Fri 4 PM", "33% under pace"],
+			["second", false, "2%", "4d", "Sun 4 PM", "41% under pace"],
+		],
+	);
+	assert.deepEqual(
+		claude.resets.map((r) => [r.account, r.count, r.clears, plain(r.expires), r.soon]),
+		[
+			["second", 2, "Week", "Fri 4 PM", true],
+			["second", undefined, "Week", "Feb 21", false],
 		],
 	);
 });
 
-test("drops providers that report no limits", () => {
-	assert.deepEqual(parseUsage(JSON.stringify({ reports: [{ provider: "anthropic", limits: [] }, { provider: "openai" }] })), []);
+test("accounts layout: the totals of what two accounts share, then each account with its own limits, pace and saved resets", () => {
+	const [pool, one, two] = groups(facts(first, second), { layout: "accounts" });
+	// The keys collapse state was stored under before the layouts.
+	assert.deepEqual([pool.key, one.key, two.key], ["pool:anthropic", "anthropic:id-first", "anthropic:id-second"]);
+	assert.deepEqual([pool.name, one.name, two.name], ["Claude, 2 accounts", "Claude first", "Claude second"]);
+	assert.deepEqual(pool.limits.map((l) => [l.label, l.percent, l.note, l.countdown]), [["Week", "20%", "37% under pace", "Next reset in 2d"]]);
+	assert.deepEqual([one.inUse, two.inUse], [true, false]);
+	assert.deepEqual(one.limits.map((l) => [l.label, l.percent, l.note, l.countdown, l.tip]), [
+		["5 hours", "100%", "40% over pace", "Resets in 2h", undefined],
+		["Week", "38%", "33% under pace", "Resets in 2d", undefined],
+	]);
+	assert.deepEqual([pool.resets.length, one.resets.length], [0, 0]);
+	assert.deepEqual(two.resets.map((r) => [r.account, r.clears]), [[undefined, "Week"], [undefined, "Week"]]);
 });
 
-test("pace headroom is the elapsed share of the window minus the used share", () => {
-	const week = 7 * 86_400_000;
-	const limit = { label: "7 Day", usedPercent: 40, resetsAt: 10 * week, windowMs: week, status: "ok" };
-	// Half the window gone: 50% elapsed, 40% used.
-	assert.equal(paceHeadroom(limit, 9.5 * week), 10);
-	assert.equal(paceHeadroom({ ...limit, usedPercent: 70 }, 9.5 * week), -20);
-	// Elapsed clamps to the window, so a stale reset time does not run past 100%.
-	assert.equal(paceHeadroom(limit, 11 * week), 60);
-	assert.equal(paceHeadroom({ ...limit, windowMs: undefined }, 9.5 * week), undefined);
+test("accounts layout: one account has no totals", () => {
+	assert.deepEqual(groups(facts(first), { layout: "accounts" }).map((g) => g.name), ["Claude Max 20x"]);
 });
 
-test("throws on output that is not JSON, so the caller can show the error", () => {
-	assert.throws(() => parseUsage("error: not logged in"));
+test("an old reading shows its age instead of its reset times", () => {
+	const old = report("second", [limit("week", 0.12, NOW + 4 * DAY)], { fetchedAt: NOW - 40 * 60_000 });
+	const [, row] = groups(facts(first, old))[0].limits[1].rows;
+	assert.deepEqual([row.dim, row.percent, row.state, row.countdown, row.clock], [true, "12%", "40m old", undefined, undefined]);
+	const [alone] = groups(facts(old))[0].limits;
+	assert.deepEqual([alone.dim, alone.note, alone.state, alone.countdown, alone.clock], [true, undefined, "40m old", undefined, undefined]);
+	const [, fresh, stale] = groups(facts(first, old), { layout: "accounts" });
+	assert.deepEqual([fresh.limits[0].state, stale.limits[0].state], [undefined, "40m old"]);
+});
+
+test("a reading from before its reset shows no percent, also under a collapsed heading", () => {
+	const past = report("first", [limit("week", 0.9, NOW - HOUR)]);
+	const [claude] = groups(facts(past));
+	assert.deepEqual([claude.top, claude.limits[0].percent, claude.limits[0].state, claude.limits[0].clock], ["–", "–", "reset due", undefined]);
+	// The other account's reading still counts.
+	assert.equal(groups(facts(past, second))[0].top, "2%");
+});
+
+test("showPace off hides the mark, the pace and a verdict that all is well, and keeps the others", () => {
+	const spent = report("first", [limit("hours", 1, NOW + 2 * HOUR), limit("week", 0.38, NOW + 2 * DAY), limit("fable", 0.88, NOW + 2 * DAY)]);
+	const [claude] = groups(facts(spent), { showPace: false });
+	assert.deepEqual(claude.limits.map((l) => l.note), ["used up", undefined, "runs out in 16h"]);
+	assert.ok(claude.limits.every((l) => l.elapsed === undefined && l.tip === undefined));
+	const [account] = groups(facts(spent), { showPace: false, layout: "accounts" });
+	assert.ok(account.limits.every((l) => l.note === undefined && l.elapsed === undefined));
+});
+
+test("resetDisplay picks the countdown or the time, on a limit and on the account rows", () => {
+	for (const [resetDisplay, countdown, clock] of [["countdown", true, false], ["time", false, true]] as const) {
+		const [hours, week] = groups(facts(first, second), { resetDisplay })[0].limits;
+		for (const drawn of [hours, ...week.rows]) assert.deepEqual([!!drawn.countdown, !!drawn.clock], [countdown, clock]);
+	}
+});
+
+test("providers without a reading, and those the setting leaves out, do not show", () => {
+	const codex = { provider: "openai-codex", limits: [{ label: "7 days", amount: { usedFraction: 0.1 } }] };
+	const all = facts(second, codex, { provider: "openai", limits: [] });
+	assert.deepEqual(groups(all).map((g) => g.name), ["Claude", "Codex"]);
+	configure("omp.usage", { providers: ["openai-codex"] });
+	try {
+		assert.deepEqual(groups(all).map((g) => g.name), ["Codex"]);
+	} finally {
+		configure("", {});
+	}
+});
+
+test("a failed run keeps the last reading and says what went wrong", async () => {
+	const runs: (string | Error)[] = [usageJson(first), new Error("omp failed\nat somewhere"), "not json"];
+	const usage = new UsageService(async () => {
+		const next = runs.shift() ?? "";
+		if (next instanceof Error) throw next;
+		return next;
+	});
+	try {
+		await usage.refresh();
+		const good = usage.current;
+		assert.equal(good?.facts.length, 1);
+		await usage.refresh();
+		assert.equal(usage.current?.error, "omp failed");
+		assert.deepEqual(usage.current?.facts, good?.facts);
+		await usage.refresh();
+		assert.ok(usage.current?.error);
+		assert.deepEqual(usage.current?.facts, good?.facts);
+	} finally {
+		usage.dispose();
+	}
+});
+
+test("a new reading keeps what omp left out of it: the last request served and the limits of a failed fetch", async () => {
+	const runs = [usageJson(first), usageJson({ ...first, limits: [], metadata: { ...first.metadata, headersUpdatedAt: undefined } })];
+	const usage = new UsageService(async () => runs.shift() ?? "");
+	try {
+		await usage.refresh();
+		await usage.refresh();
+		assert.equal(usage.current?.facts[0].servedAt, NOW - HOUR / 10);
+		assert.equal(usage.current?.facts[0].limits.length, 2);
+	} finally {
+		usage.dispose();
+	}
+});
+
+test("a name from the settings wins over the names file and applies at once; the file applies at a refresh", async () => {
+	const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-usage-names-"));
+	const onDidChangeConfiguration = vscode.workspace.onDidChangeConfiguration;
+	const config = new vscode.EventEmitter<{ affectsConfiguration(key: string): boolean }>();
+	const settings: Record<string, unknown> = {};
+	Object.assign(vscode.workspace, {
+		onDidChangeConfiguration: config.event,
+		getConfiguration: () => ({ get: <V>(key: string, fallback?: V) => (key in settings ? settings[key] : fallback) }),
+	});
+	settings.agentDir = agentDir;
+	const names = (byEmail: Record<string, string>) => fs.writeFileSync(path.join(agentDir, "usage-names.json"), JSON.stringify(byEmail));
+	names({ "First@example.com": "file one", "second@example.com": "file two" });
+	const usage = new UsageService(async () => usageJson(first, second));
+	const shown = () => usage.current?.facts.map((f) => f.name);
+	try {
+		await usage.refresh();
+		assert.deepEqual(shown(), ["file one", "file two"]);
+		// By email in another case, and by account id where the file has the email.
+		settings.accountNames = { "first@example.com": "mine", "id-second": "mine too" };
+		config.fire({ affectsConfiguration: (key) => key === "omp.usage.accountNames" });
+		assert.deepEqual(shown(), ["mine", "mine too"]);
+		settings.accountNames = {};
+		names({ "first@example.com": "new" });
+		await usage.refresh();
+		assert.deepEqual(shown(), ["new", undefined]);
+	} finally {
+		usage.dispose();
+		Object.assign(vscode.workspace, { onDidChangeConfiguration, getConfiguration });
+		fs.rmSync(agentDir, { recursive: true, force: true });
+	}
 });
 
 test("a refresh that cannot start omp shows the error, and the next refresh tries again", { skip: process.platform !== "win32" }, async () => {
@@ -234,50 +252,16 @@ test("without an omp to run, the usage view says so instead of showing the spawn
 	}
 });
 
-test("pools the limits that two or more accounts of one provider share", () => {
-	const week = 7 * 86_400_000;
-	const limit = (label: string, usedPercent: number, resetsAt: number, status = "ok") => ({ label, usedPercent, resetsAt, windowMs: week, status });
-	const providers: UsageProvider[] = [
-		{ id: "anthropic", key: "anthropic:a", name: "Claude first", limits: [limit("7 Day", 44, 15 * week), limit("5 Hour", 10, 15 * week)] },
-		{ id: "openai-codex", key: "openai-codex:c", name: "Codex", limits: [limit("7 Day", 90, 15 * week)] },
-		{ id: "anthropic", key: "anthropic:b", name: "Claude second", limits: [limit("7 Day", 100, 10 * week, "exhausted")] },
-	];
-	const pools = usagePools(providers);
-	// One pool, for the provider with two accounts; "5 Hour" only one account reports stays out.
-	assert.deepEqual(
-		pools.map((p) => [p.key, p.name, p.accounts, p.limits.map((l) => [l.label, l.usedPercent, l.resetsAt, l.full, l.members.length])]),
-		[["pool:anthropic", "Claude, 2 accounts", 2, [["7 Day", 72, 10 * week, false, 2]]]],
-	);
-	// Both accounts used up: the pool is full.
-	providers[0].limits[0] = limit("7 Day", 100, 15 * week);
-	assert.equal(usagePools(providers)[0].limits[0].full, true);
-	assert.deepEqual(usagePools(providers.slice(0, 2)), []);
-});
-
-test("pool pace is the mean of the accounts' elapsed shares minus the pool's used share", () => {
-	const week = 7 * 86_400_000;
-	const now = 10 * week;
-	// One account 2 days into its week at 44%, the other 8 hours before its reset at 100%.
-	const a = { label: "7 Day", usedPercent: 44, resetsAt: now + 5 * 86_400_000, windowMs: week, status: "ok" };
-	const b = { label: "7 Day", usedPercent: 100, resetsAt: now + 8 * 3_600_000, windowMs: week, status: "exhausted" };
-	const pooled = { label: "7 Day", usedPercent: 72, full: false, members: [a, b] };
-	// Elapsed: 28.57% and 95.24%, mean 61.9; used 72. Each account alone: 15 and 5 over pace.
-	assert.equal(poolHeadroom(pooled, now), -10);
-	assert.equal(paceHeadroom(a, now), -15);
-	assert.equal(paceHeadroom(b, now), -5);
-	assert.equal(poolHeadroom({ ...pooled, members: [a, { ...b, windowMs: undefined }] }, now), undefined);
-});
-
-test("a limit warning for an omp pass window does not silence the other window", () => {
+/** A monitor on readings the test sets, with what it warned about and what its status bar item shows. */
+function monitored(settings: Record<string, unknown> = {}) {
 	const shown: string[] = [];
-	const showWarningMessage = vscode.window.showWarningMessage;
+	const item: { text?: string; tooltip?: string; backgroundColor?: { id: string }; visible?: boolean } = {};
+	const { showWarningMessage, createStatusBarItem } = vscode.window;
 	Object.assign(vscode.window, {
-		showWarningMessage: async (message: string) => {
-			shown.push(message.replace(/ \(resets .*\)$/, ""));
-			return undefined;
-		},
+		showWarningMessage: async (message: string) => void shown.push(plain(message) ?? ""),
+		createStatusBarItem: () => Object.assign(item, { show: () => (item.visible = true), hide: () => (item.visible = false), dispose() {} }),
 	});
-	const now = Date.now();
+	configure("omp.usage", settings);
 	let snapshot: UsageSnapshot | undefined;
 	const changed = new vscode.EventEmitter<UsageSnapshot>();
 	const usage = {
@@ -287,26 +271,77 @@ test("a limit warning for an omp pass window does not silence the other window",
 		onDidChange: changed.event,
 		refresh: async () => {},
 	};
-	const refreshed = (used5h: number, usedWeekly: number) => {
-		snapshot = { providers: parseUsage(JSON.stringify({ reports: [stencilReport("acct-a", used5h, usedWeekly, now)] })), fetchedAt: now };
-		changed.fire(snapshot);
-	};
 	const stored = new Map<string, unknown>();
 	const state = {
 		get: (key: string, fallback?: unknown) => (stored.has(key) ? stored.get(key) : fallback),
 		update: async (key: string, value: unknown) => void stored.set(key, value),
 	};
 	const monitor = new UsageMonitor(usage as unknown as UsageService, state as unknown as vscode.Memento);
+	return {
+		shown,
+		item,
+		read: (...reports: unknown[]) => {
+			snapshot = { facts: facts(...reports), fetchedAt: Date.now() };
+			changed.fire(snapshot);
+		},
+		dispose: () => {
+			monitor.dispose();
+			configure("", {});
+			Object.assign(vscode.window, { showWarningMessage, createStatusBarItem });
+		},
+	};
+}
+
+test("each limit warns once until it resets, whatever the others did", () => {
+	const now = Date.now();
+	const m = monitored();
+	const read = (hours: number, week: number) =>
+		m.read(report("first", [limit("hours", hours, now + HOUR), limit("week", week, now + DAY)], { fetchedAt: now }));
 	try {
-		refreshed(0.85, 0.5);
-		assert.deepEqual(shown, ["omp pass Pro 5 Hour limit at 85%"]);
-		refreshed(0.88, 0.93);
-		assert.deepEqual(shown, ["omp pass Pro 5 Hour limit at 85%", "omp pass Pro Weekly limit at 93%"]);
-		// Each window warns once until it resets.
-		refreshed(0.95, 0.97);
-		assert.equal(shown.length, 2);
+		read(0.85, 0.5);
+		assert.equal(m.shown.length, 1);
+		assert.match(m.shown[0], /^Claude Max 20x 5 hours limit at 85%, runs out in 4\dm \(resets .+\)$/);
+		read(0.88, 0.93);
+		assert.equal(m.shown.length, 2);
+		assert.match(m.shown[1], /^Claude Max 20x Week limit at 93%/);
+		read(0.95, 0.97);
+		assert.equal(m.shown.length, 2);
 	} finally {
-		monitor.dispose();
-		Object.assign(vscode.window, { showWarningMessage });
+		m.dispose();
+	}
+});
+
+test("an old reading and one from before the reset do not warn", () => {
+	const now = Date.now();
+	const m = monitored();
+	try {
+		m.read(
+			report("first", [limit("week", 0.9, now + DAY)], { fetchedAt: now - HOUR }),
+			report("second", [limit("week", 0.9, now - 60_000)], { fetchedAt: now }),
+		);
+		assert.deepEqual(m.shown, []);
+	} finally {
+		m.dispose();
+	}
+});
+
+test("the status bar shows the most-used limit that still counts, and its tooltip every limit", () => {
+	const now = Date.now();
+	const m = monitored({ statusBar: true, notifyOnWarn: false });
+	try {
+		m.read(
+			report("first", [limit("hours", 1, now - 60_000), limit("week", 0.85, now + 6 * DAY)], { fetchedAt: now }),
+			report("second", [limit("week", 0.12, now + 2 * DAY)], { fetchedAt: now }),
+		);
+		assert.equal(m.item.visible, true);
+		assert.equal(m.item.text, "$(pulse) Claude first 85% · 6d");
+		assert.equal(m.item.backgroundColor?.id, "statusBarItem.warningBackground");
+		const lines = plain(m.item.tooltip?.replaceAll("\n", "|"))?.split("|") ?? [];
+		assert.match(lines[0], /^Claude, 2 accounts Week: 49%, .+, next reset /);
+		assert.ok(lines.includes("Claude first 5 hours: –, reset due"), lines.join("\n"));
+		assert.match(lines.find((l) => l.startsWith("Claude first Week")) ?? "", /: 85%, runs out in .+, resets /);
+		assert.match(lines.find((l) => l.startsWith("Claude second Week")) ?? "", /: 12%, lasts, resets /);
+	} finally {
+		m.dispose();
 	}
 });

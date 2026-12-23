@@ -1,16 +1,6 @@
+import type { AccountView, Meter } from "@mystravil/omp-usage";
 import * as vscode from "vscode";
-import {
-	formatCountdown,
-	paceHeadroom,
-	poolHeadroom,
-	refreshMinutes,
-	showPace,
-	type UsageLimit,
-	type UsageService,
-	usagePools,
-	visibleProviders,
-	warnPercent,
-} from "./usage";
+import { clock, percentText, providerViews, refreshMinutes, showPace, stateText, type UsageService, verdictText, warnPercent } from "./usage";
 
 /**
  * Usage outside the sidebar: a status bar item for the most-used limit, and a warning
@@ -74,24 +64,24 @@ export class UsageMonitor implements vscode.Disposable {
 			this.item.show();
 			return;
 		}
-		const providers = visibleProviders(snapshot.providers);
-		let worst: { name: string; limit: UsageLimit } | undefined;
-		const lines: string[] = [];
-		const pace = showPace();
 		const now = Date.now();
-		const paceText = (headroom: number | undefined) =>
-			headroom === undefined ? "" : headroom >= 0 ? `, ${headroom}% under pace` : `, ${-headroom}% over pace`;
-		for (const pool of usagePools(providers)) {
-			for (const l of pool.limits) {
-				const headroom = pace ? poolHeadroom(l, now) : undefined;
-				lines.push(`${pool.name} ${l.label}: ${l.usedPercent}%${paceText(headroom)}${l.resetsAt ? `, next reset ${resetTime(l.resetsAt)}` : ""}`);
+		const pace = showPace();
+		const line = (name: string, limit: Meter & { label: string }, age: string | undefined, resets: string) => {
+			const state = stateText(limit, age);
+			const reset = state ?? (limit.stale || limit.resetsAt === undefined ? undefined : `${resets} ${clock(limit.resetsAt, now)}`);
+			return `${name} ${limit.label}: ${[percentText(limit), verdictText(limit, pace), reset].filter(Boolean).join(", ")}`;
+		};
+		let worst: { account: AccountView; limit: Meter } | undefined;
+		const lines: string[] = [];
+		for (const p of providerViews(snapshot.facts, now)) {
+			for (const { label, total, accounts } of p.limits) {
+				if (accounts.length > 1) lines.push(line(`${p.name}, ${accounts.length} accounts`, { label, ...total }, undefined, "next reset"));
 			}
-		}
-		for (const p of providers) {
-			for (const l of p.limits) {
-				if (!worst || l.usedPercent > worst.limit.usedPercent) worst = { name: p.name, limit: l };
-				const headroom = pace ? paceHeadroom(l, now) : undefined;
-				lines.push(`${p.name} ${l.label}: ${l.usedPercent}%${paceText(headroom)}${l.resetsAt ? `, resets ${resetTime(l.resetsAt)}` : ""}`);
+			for (const account of p.accounts) {
+				for (const limit of account.limits) {
+					if (!limit.resetDue && (!worst || limit.percent > worst.limit.percent)) worst = { account, limit };
+					lines.push(line(account.title, limit, account.age, "resets"));
+				}
 			}
 		}
 		if (snapshot.error) lines.push(`Last refresh failed: ${snapshot.error}`);
@@ -99,13 +89,14 @@ export class UsageMonitor implements vscode.Disposable {
 			this.item.hide();
 			return;
 		}
-		const { name, limit } = worst;
-		this.item.text = `$(pulse) ${name} ${limit.usedPercent}%${limit.resetsAt ? ` · ${formatCountdown(limit.resetsAt - Date.now())}` : ""}`;
+		const { account, limit } = worst;
+		const when = stateText(limit, account.age) ?? limit.resetsIn;
+		this.item.text = `$(pulse) ${account.title} ${percentText(limit)}${when ? ` · ${when}` : ""}`;
 		this.item.tooltip = lines.join("\n");
 		this.item.backgroundColor =
-			limit.usedPercent >= 100 || limit.status === "exhausted"
+			limit.tone === "full"
 				? new vscode.ThemeColor("statusBarItem.errorBackground")
-				: limit.usedPercent >= warnPercent()
+				: limit.tone === "warn"
 					? new vscode.ThemeColor("statusBarItem.warningBackground")
 					: undefined;
 		this.item.show();
@@ -120,21 +111,23 @@ export class UsageMonitor implements vscode.Disposable {
 		const snapshot = this.usage.current;
 		if (!snapshot || !vscode.workspace.getConfiguration("omp.usage").get<boolean>("notifyOnWarn", true)) return;
 		const threshold = warnPercent();
+		const pace = showPace();
 		const now = Date.now();
-		// Account key + limit label -> reset time of the window already warned about; null when omp gave
-		// none. parseUsage labels each window apart, so a warning for one window keeps the other's.
+		// Account id + limit label -> reset time of the window already warned about; null when omp gave none.
 		const warned = { ...this.state.get<Record<string, number | null>>(UsageMonitor.WARNED_KEY, {}) };
 		let changed = false;
-		for (const p of visibleProviders(snapshot.providers)) {
-			for (const l of p.limits) {
-				if (l.usedPercent < threshold) continue;
-				const key = `${p.key}\n${l.label}`;
+		for (const account of providerViews(snapshot.facts, now).flatMap((p) => p.accounts)) {
+			for (const limit of account.limits) {
+				// An old reading, or one from before the reset, says nothing about now.
+				if (limit.percent < threshold || limit.stale || limit.resetDue) continue;
+				const key = `${account.id}\n${limit.label}`;
 				const until = warned[key];
 				if (until === null || (until !== undefined && now < until)) continue;
-				warned[key] = l.resetsAt ?? null;
+				warned[key] = limit.resetsAt ?? null;
 				changed = true;
-				const reset = l.resetsAt ? ` (resets ${resetTime(l.resetsAt)})` : "";
-				void vscode.window.showWarningMessage(`${p.name} ${l.label} limit at ${l.usedPercent}%${reset}`);
+				const verdict = verdictText(limit, pace);
+				const reset = limit.resetsAt === undefined ? "" : ` (resets ${clock(limit.resetsAt, now)})`;
+				void vscode.window.showWarningMessage(`${account.title} ${limit.label} limit at ${percentText(limit)}${verdict ? `, ${verdict}` : ""}${reset}`);
 			}
 		}
 		if (!changed) return;
@@ -147,11 +140,4 @@ export class UsageMonitor implements vscode.Disposable {
 		clearInterval(this.tickTimer);
 		for (const d of this.disposables) d.dispose();
 	}
-}
-
-/** Local reset time, with the weekday once it is not today. Matches the sidebar. */
-function resetTime(ms: number): string {
-	const d = new Date(ms);
-	const time = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-	return d.toDateString() === new Date().toDateString() ? time : `${d.toLocaleDateString([], { weekday: "short" })} ${time}`;
 }

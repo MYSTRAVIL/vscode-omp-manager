@@ -4,7 +4,7 @@ import * as vscode from "vscode";
 import { isWithin, normPath } from "./config";
 import type { SessionIndex, SessionInfo } from "./sessions";
 import type { SessionState, SessionTracker } from "./tracker";
-import { refreshMinutes, showPace, type UsageService, usagePools, visibleProviders, warnPercent } from "./usage";
+import { providerViews, refreshMinutes, showPace, type UsageService, usageGroups } from "./usage";
 import { worktreeFolders } from "./worktrees";
 
 // One webview holds both sections. Separate VS Code views split the sidebar height
@@ -40,22 +40,55 @@ section.collapsed#sessions .body { display: none; }
 .provider, .group { font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--vscode-descriptionForeground); }
 .provider { display: flex; align-items: center; gap: 2px; width: 100%; margin: 8px 0; padding: 1px 4px 1px 0; border-radius: 3px; text-align: left; }
 .provider:focus-visible { outline: 1px solid var(--vscode-focusBorder); }
+.provider .dot { margin-right: 4px; }
 .provider .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .provider.collapsed .chev { transform: rotate(-90deg); }
 .limit { margin: 0 0 12px; }
 .limit:last-child { margin-bottom: 2px; }
-.row { display: flex; justify-content: space-between; margin-bottom: 5px; }
+.dim { opacity: .65; }
+/* One line: when it gets narrow the account's name gives way first, then the verdict. */
+.row { display: flex; align-items: baseline; margin-bottom: 5px; white-space: nowrap; }
+.row span, .rows span, .saved span, .reset span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row .what { flex: none; max-width: 60%; }
+.row .who { flex-shrink: 1000000; font-size: 11px; margin-left: 8px; }
+.row .note { font-size: 11px; margin-left: auto; padding-left: 8px; }
+.row .can { flex: none; align-self: center; margin-left: 4px; }
+.row .percent { flex: none; margin-left: 6px; }
+.warn { color: var(--vscode-editorWarning-foreground); }
+.full { color: var(--vscode-errorForeground); }
 .bar { position: relative; height: 4px; border-radius: 2px; background: var(--vscode-editorWidget-border, rgba(128,128,128,.25)); overflow: hidden; }
 .fill { height: 100%; background: var(--vscode-descriptionForeground); }
 .fill.warn { background: var(--vscode-editorWarning-foreground); }
 .fill.full { background: var(--vscode-errorForeground); }
 /* Where usage would be at an even pace through the window. The sidebar-colored edges keep it visible on any fill color. */
 .mark { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--vscode-foreground); box-shadow: 0 0 0 1px var(--vscode-sideBar-background, var(--vscode-editor-background)); }
-.pace { font-size: 11px; margin-right: 6px; }
-.pace.over { color: var(--vscode-editorWarning-foreground); }
 .reset { display: flex; justify-content: space-between; gap: 8px; font-size: 11px; margin-top: 4px; }
+/* omp-usage says "reset due"; here it starts a line. */
+.reset span:first-child::first-letter { text-transform: uppercase; }
 /* The local time keeps its right-hand place when the countdown is hidden. */
-.reset .at { margin-left: auto; }
+.reset .at { flex: none; margin-left: auto; }
+/* The accounts of a limit. All rows share the columns, and a column without content takes no space. */
+.rows { display: grid; grid-template-columns: fit-content(35%) minmax(20px, 1fr) repeat(3, auto); font-size: 11px; }
+.acct { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; margin-top: 6px; }
+.acct .name { min-width: 52px; margin-right: 6px; }
+.acct .name .dot { display: inline-block; margin-right: 5px; vertical-align: 1px; }
+.acct .percent, .acct .in, .acct .at, .acct .state { padding-left: 6px; text-align: right; }
+.acct .percent { min-width: 30px; }
+.acct .in { min-width: 42px; }
+.acct .at { min-width: 62px; }
+.acct .state { grid-column: 4 / -1; }
+.dot.on { background: var(--vscode-foreground); }
+.saved { display: grid; grid-template-columns: auto fit-content(35%) minmax(0, 1fr) auto; column-gap: 6px; row-gap: 4px; font-size: 11px; }
+.saved .what { grid-column: 1 / -1; font-size: var(--vscode-font-size); }
+.saved .one { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; color: var(--vscode-descriptionForeground); }
+.saved .one.soon { color: var(--vscode-foreground); }
+.saved .icon { display: flex; align-items: center; gap: 3px; }
+.saved .clears { grid-column-end: 4; }
+.saved .icon + .clears { grid-column-start: 2; }
+.saved .expires { text-align: right; }
+/* Below 280px of content the countdown goes, then the small bars and the word "expires". */
+@media (max-width: 275px) { .rows.both .in { display: none; } }
+@media (max-width: 229px) { .row .who, .acct .bar, .saved .wide { display: none; } .acct .percent { grid-column: 3; } .acct .at { grid-column: 5; } .acct .name { grid-column: 1 / 3; } }
 
 .new { display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 4px; margin: 4px 0 8px; border-radius: 4px; text-align: left; }
 .new:hover, .item:hover { background: var(--vscode-list-hoverBackground); }
@@ -108,6 +141,7 @@ html { scrollbar-color: auto; }
 
 const CHEVRON_SVG = `<svg class="chev" width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M7.976 10.072l4.357-4.357.62.618L8.284 11h-.618L3 6.333l.619-.618 4.357 4.357z"/></svg>`;
 const PLUS_SVG = `<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M14 7v1H8v6H7V8H1V7h6V1h1v6h6z"/></svg>`;
+const RESET_SVG = `<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3.67 2.4V6h3.6M3.67 6a5 5 0 1 1-.59 3.4"/></svg>`;
 const SEARCH_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" class="muted"><path d="M15.25 14.19l-4.07-4.07a5.5 5.5 0 1 0-1.06 1.06l4.07 4.07 1.06-1.06zM6.5 11a4.5 4.5 0 1 1 0-9 4.5 4.5 0 0 1 0 9z"/></svg>`;
 
 const BODY = `
@@ -126,7 +160,7 @@ const BODY = `
 
 const SCRIPT = `
 const vscode = acquireVsCodeApi();
-const CHEVRON = ${JSON.stringify(CHEVRON_SVG)}, PLUS = ${JSON.stringify(PLUS_SVG.replace('width="16" height="16"', 'width="14" height="14"'))};
+const CHEVRON = ${JSON.stringify(CHEVRON_SVG)}, RESET = ${JSON.stringify(RESET_SVG)}, PLUS = ${JSON.stringify(PLUS_SVG.replace('width="16" height="16"', 'width="14" height="14"'))};
 function esc(s) { return String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
 function ago(ms) {
 	const s = Math.max(0, (Date.now() - ms) / 1000);
@@ -135,19 +169,6 @@ function ago(ms) {
 	if (s < 86400) return Math.floor(s / 3600) + "h";
 	if (s < 604800) return Math.floor(s / 86400) + "d";
 	return new Date(ms).toLocaleDateString();
-}
-function until(ms) {
-	const m = Math.max(1, Math.ceil((ms - Date.now()) / 60000));
-	const d = Math.floor(m / 1440), h = Math.floor((m % 1440) / 60), min = m % 60;
-	if (d) return d + "d" + (h ? " " + h + "h" : "");
-	if (h) return h + "h" + (min ? " " + min + "m" : "");
-	return min + "m";
-}
-// Local wall-clock reset time; adds the weekday once the reset is not today.
-function resetAt(ms) {
-	const d = new Date(ms);
-	const time = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-	return d.toDateString() === new Date().toDateString() ? time : d.toLocaleDateString([], { weekday: "short" }) + " " + time;
 }
 
 // Collapse state survives the webview being hidden and restored.
@@ -169,66 +190,56 @@ for (const head of document.querySelectorAll(".head")) {
 applyCollapsed();
 
 const usageBody = document.getElementById("usage-body");
-let usage, pools, warnPercent, resetDisplay, showPace;
-// Percent of the limit's window gone; null without a window or with pacing off. Matches elapsedPercent in usage.ts.
-function elapsedOf(l, now) {
-	return showPace && l.resetsAt && l.windowMs ? Math.min(Math.max((now - (l.resetsAt - l.windowMs)) / l.windowMs, 0), 1) * 100 : null;
+// The host sends every text ready to draw: see usageGroups in usage.ts.
+let usage;
+function span(cls, text) { return text === undefined ? "" : '<span class="' + cls + '">' + esc(text) + '</span>'; }
+function tip(text) { return text === undefined ? "" : ' title="' + esc(text) + '"'; }
+// A collapsible heading. A collapsed one still shows its highest usage.
+function headingHtml(g, collapsed) {
+	return '<button class="provider' + (collapsed ? " collapsed" : "") + '" data-provider="' + esc(g.key) + '" aria-expanded="' + !collapsed + '">' + CHEVRON
+		+ (g.inUse ? '<span class="dot on" title="In use"></span>' : "") + span("name", g.name) + (collapsed ? span("count", g.top) : "") + '</button>';
 }
-// A collapsible account or pool heading. A collapsed one still shows its highest usage.
-function heading(key, name, limits) {
-	const collapsed = !!state.providers[key];
-	const top = Math.max(0, ...limits.map(l => l.usedPercent));
-	const html = '<button class="provider' + (collapsed ? " collapsed" : "") + '" data-provider="' + esc(key) + '" aria-expanded="' + !collapsed + '">' + CHEVRON
-		+ '<span class="name">' + esc(name) + '</span>' + (collapsed ? '<span class="count">' + top + '%</span>' : "") + '</button>';
-	return { collapsed, html };
+function barHtml(m) {
+	return '<div class="bar"><div class="fill ' + m.tone + '" style="width:' + m.used + '%"></div>'
+		+ (m.elapsed === undefined ? "" : '<div class="mark" style="left:' + m.elapsed + '%"></div>') + '</div>';
 }
-// One meter. countdown: what the reset countdown says, such as "Resets in".
-function meter(label, used, cls, elapsed, resetsAt, countdown) {
-	const headroom = elapsed === null ? null : Math.round(elapsed - used);
-	const pace = headroom === null ? "" : headroom >= 0
-		? '<span class="pace muted">' + headroom + '% under pace</span>'
-		: '<span class="pace over">' + -headroom + '% over pace</span>';
-	return '<div class="limit"><div class="row"><span>' + esc(label) + '</span><span>' + pace + used + '%</span></div>'
-		+ '<div class="bar"><div class="fill ' + cls + '" style="width:' + used + '%"></div>'
-		+ (elapsed === null ? "" : '<div class="mark" style="left:' + elapsed + '%"></div>') + '</div>'
-		+ (resetsAt ? '<div class="reset muted">'
-			+ (resetDisplay !== "time" ? '<span>' + countdown + ' ' + until(resetsAt) + '</span>' : "")
-			+ (resetDisplay !== "countdown" ? '<span class="at">' + resetAt(resetsAt) + '</span>' : "")
-			+ '</div>' : "")
-		+ '</div>';
+function accountHtml(a) {
+	return '<div class="acct' + (a.dim ? " dim" : "") + '"' + tip(a.tip) + '>'
+		+ '<span class="name muted" title="' + esc(a.account) + (a.inUse ? ", in use" : "") + '"><span class="dot' + (a.inUse ? " on" : "") + '"></span>' + esc(a.account) + '</span>'
+		+ barHtml(a) + span("percent " + a.tone, a.percent) + span("in muted", a.countdown) + span("at muted", a.clock) + span("state muted", a.state) + '</div>';
+}
+function limitHtml(l) {
+	const under = span("", l.state === undefined ? l.countdown : l.state) + span("at", l.clock);
+	const both = l.rows.some(a => a.countdown !== undefined && a.clock !== undefined);
+	return '<div class="limit"><div' + (l.dim ? ' class="dim"' : "") + tip(l.tip) + '><div class="row">' + span("what", l.label) + span("who muted", l.account)
+		+ '<span class="note ' + (l.tone === "normal" ? "muted" : l.tone) + '">' + (l.note === undefined ? "" : esc(l.note)) + '</span>'
+		+ (l.canReset ? '<span class="can ' + l.tone + '" title="A saved reset would empty this limit">' + RESET + '</span>' : "")
+		+ span("percent", l.percent) + '</div>' + barHtml(l) + (under ? '<div class="reset muted">' + under + '</div>' : "") + '</div>'
+		+ (l.rows.length ? '<div class="rows' + (both ? " both" : "") + '">' + l.rows.map(accountHtml).join("") + '</div>' : "") + '</div>';
+}
+function savedHtml(resets) {
+	return '<div class="limit saved"><span class="what">Saved resets</span>' + resets.map(r =>
+		'<div class="one' + (r.soon ? " soon" : "") + '"><span class="icon">' + RESET + (r.count === undefined ? "" : r.count + "×") + '</span>'
+		+ span("", r.account) + '<span class="clears">' + esc(r.clears || "") + '</span>'
+		+ '<span class="expires">' + (r.expires === undefined ? "" : '<span class="wide">expires </span>' + esc(r.expires)) + '</span></div>').join("") + '</div>';
 }
 function renderUsage() {
-	if (!usage) { usageBody.innerHTML = '<div class="muted">Loading usage…</div>'; return; }
+	if (!usage || !usage.groups) { usageBody.innerHTML = '<div class="muted">Loading usage…</div>'; return; }
 	let html = usage.error ? '<div class="error">' + esc(usage.error) + '</div>' : "";
 	if (usage.missing) html += '<button class="link" data-setting="omp.executable">Open the omp.executable setting</button>';
-	if (!usage.providers.length && !usage.error) html += '<div class="muted">No usage data. Log in with omp first.</div>';
-	const now = Date.now(), shown = new Set();
-	for (const p of usage.providers) {
-		// A provider's pool heads its accounts.
-		const pool = pools.find(x => x.id === p.id);
-		if (pool && !shown.has(pool.key)) {
-			shown.add(pool.key);
-			const head = heading(pool.key, pool.name, pool.limits);
-			html += head.html;
-			if (!head.collapsed) for (const l of pool.limits) {
-				// Matches poolHeadroom in usage.ts.
-				const each = l.members.map(m => elapsedOf(m, now));
-				const elapsed = each.includes(null) ? null : each.reduce((a, b) => a + b, 0) / each.length;
-				const label = l.members.length < pool.accounts ? l.label + " (" + l.members.length + " accounts)" : l.label;
-				html += meter(label, l.usedPercent, l.full ? "full" : l.usedPercent >= warnPercent ? "warn" : "", elapsed, l.resetsAt, "Next reset in");
-			}
-		}
-		const head = heading(p.key, p.name, p.limits);
-		html += head.html;
-		if (head.collapsed) continue;
-		for (const l of p.limits) {
-			const cls = l.usedPercent >= 100 || l.status === "exhausted" ? "full" : l.usedPercent >= warnPercent ? "warn" : "";
-			html += meter(l.label, l.usedPercent, cls, elapsedOf(l, now), l.resetsAt, "Resets in");
-		}
+	if (!usage.groups.length && !usage.error) html += '<div class="muted">No usage data. Log in with omp first.</div>';
+	for (const g of usage.groups) {
+		const collapsed = !!state.providers[g.key];
+		html += headingHtml(g, collapsed);
+		if (!collapsed) html += g.limits.map(limitHtml).join("") + (g.resets.length ? savedHtml(g.resets) : "");
 	}
+	// A redraw comes at least once a minute; keep keyboard focus on the same heading.
+	const active = document.activeElement;
+	const focused = active && active.dataset ? active.dataset.provider : undefined;
 	usageBody.innerHTML = html;
+	if (focused !== undefined) for (const h of usageBody.querySelectorAll(".provider")) if (h.dataset.provider === focused) h.focus({ preventScroll: true });
 }
-// Collapsed accounts and pools by key: two accounts can share a heading.
+// Collapsed headings by key: two accounts can share a heading.
 state.providers = state.providers || {};
 usageBody.addEventListener("click", e => {
 	const link = e.target.closest("[data-setting]");
@@ -392,10 +403,10 @@ list.addEventListener("scroll", () => {
 });
 
 window.addEventListener("message", e => {
-	if (e.data.type === "usage") { ({ snapshot: usage, pools, warnPercent, resetDisplay, showPace } = e.data); renderUsage(); }
+	if (e.data.type === "usage") { usage = e.data; renderUsage(); }
 	else if (e.data.type === "sessions") { ({ items, groupBy, elsewhere } = e.data); renderSessions(); }
 });
-setInterval(() => { renderUsage(); renderSessions(); }, 60000);
+setInterval(renderSessions, 60000);
 renderUsage();
 renderSessions();
 vscode.postMessage({ type: "ready" });
@@ -464,6 +475,8 @@ export class OmpViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
 	private view: vscode.WebviewView | undefined;
 	private sessionsDirty = true;
 	private usageTimer: NodeJS.Timeout | undefined;
+	// Countdowns, verdicts and ages change between refreshes.
+	private tickTimer: NodeJS.Timeout | undefined;
 	private readonly subs: vscode.Disposable[] = [];
 
 	constructor(
@@ -515,25 +528,32 @@ export class OmpViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
 	/** Polls usage only while the view is visible; refreshes on reveal when stale. */
 	private scheduleUsage(): void {
 		clearInterval(this.usageTimer);
-		this.usageTimer = undefined;
+		clearInterval(this.tickTimer);
+		this.usageTimer = this.tickTimer = undefined;
 		if (!this.view?.visible) return;
 		const minutes = refreshMinutes();
 		const age = Date.now() - (this.usage.current?.fetchedAt ?? 0);
 		if (age > 60_000) void this.usage.refresh();
 		this.usageTimer = setInterval(() => void this.usage.refresh(), minutes * 60_000);
+		this.tickTimer = setInterval(() => this.postUsage(), 60_000);
 	}
 
 	private postUsage(): void {
 		if (!this.view) return;
 		const snapshot = this.usage.current;
-		const providers = snapshot ? visibleProviders(snapshot.providers) : [];
+		const now = Date.now();
+		const config = vscode.workspace.getConfiguration("omp.usage");
 		void this.view.webview.postMessage({
 			type: "usage",
-			snapshot: snapshot && { ...snapshot, providers },
-			pools: usagePools(providers),
-			warnPercent: warnPercent(),
-			resetDisplay: vscode.workspace.getConfiguration("omp").get<string>("usage.resetDisplay", "both"),
-			showPace: showPace(),
+			groups:
+				snapshot &&
+				usageGroups(providerViews(snapshot.facts, now), now, {
+					layout: config.get<string>("layout", "limits"),
+					showPace: showPace(),
+					resetDisplay: config.get<string>("resetDisplay", "both"),
+				}),
+			error: snapshot?.error,
+			missing: snapshot?.missing,
 		});
 	}
 
@@ -580,6 +600,7 @@ export class OmpViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
 
 	dispose(): void {
 		clearInterval(this.usageTimer);
+		clearInterval(this.tickTimer);
 		for (const s of this.subs) s.dispose();
 	}
 }

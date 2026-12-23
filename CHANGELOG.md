@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.13.0
+
+- The usage view lists each limit once, such as "Week", with a meter for all accounts of the provider and a compact row for each account under it: its usage, the time until its reset and the reset's local time. The old view, one section per account, is still there: set `omp.usage.layout` to `accounts`.
+- Each limit says whether you get through: "lasts", "on pace", "runs out in 16h" or "used up". Hover a meter for the exact pace. A meter also turns to the warning color when the limit will run out before its reset, even below `omp.usage.warnPercent`.
+- Saved resets show under the limits, with what each one empties and when it expires. A ↺ next to a limit that is running out or used up means that a saved reset would empty it.
+- A dot marks the account that omp is using.
+- A reading that omp fetched more than 15 minutes ago is dimmed and shows its age instead of its reset times. A limit whose reset time has passed since the last reading shows "–" and "reset due" instead of the old percent. Neither triggers a warning.
+- Limits have plain names: "5 hours", "Week" and "Fable week" instead of "5 Hour", "7 Day" and "7 Day (Fable)". So a limit that already warned can warn once more after the update.
+- The meter for several accounts counts a bigger plan for more than a smaller one. Until now it was the plain average.
+- 100% shows only when nothing is left.
+- Accounts can also get their names from a `usage-names.json` file in omp's agent directory, which other apps that show omp's usage read too. `omp.usage.accountNames` wins over it.
+- The status bar item, its tooltip and the limit warnings use the same names, colors and wording as the view.
+- `omp.usage.providers` offers `stencil` (omp pass).
+- A usage heading keeps the keyboard focus when the view refreshes or you collapse it.
+
 ## 0.12.0
 
 - Tern sessions use Tern 1.0.2. The first Tern session after the update downloads it, about 120 MB, and removes the old version.
