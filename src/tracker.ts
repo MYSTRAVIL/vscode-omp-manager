@@ -5,10 +5,12 @@ import { setTimeout as sleep } from "node:timers/promises";
 import * as vscode from "vscode";
 import { launcherEnv, mergeEnv, normPath, ompExecutable, terminalMapDir } from "./config";
 import { type Renderer, type SessionHost, TerminalHost, wantedRenderer } from "./hosts";
-import { leaseHeld } from "./lease";
+import { type LeaseState, leaseState } from "./lease";
+import { log } from "./log";
 import { loadPty } from "./pty";
 import type { SessionIndex } from "./sessions";
 import { TERN_ENV, TernHost, ternOmpOverlay } from "./tern";
+import { DirWatcher } from "./watch";
 
 /** Env var the omp-side hook reads to tie a session to the terminal or Tern tab that runs it. */
 export const TERMINAL_ENV = "OMP_VSCODE_TERMINAL";
@@ -25,6 +27,8 @@ const TERN_SPAWN_WAIT_MS = 20_000;
 // omp reports its session a second or two after it starts, but an overloaded machine has
 // taken over 15 seconds. Silence past this means the hook did not load or omp is stuck.
 const REPORT_TIMEOUT_MS = 60_000;
+// A killed omp changes no record, so the reported process ids are looked up this often.
+const ALIVE_CHECK_MS = 15_000;
 // Map files written for omp started by hand in a shell terminal, not by this extension.
 const ADOPTED_PREFIX = "pid-";
 
@@ -54,6 +58,9 @@ interface SavedSession {
 	cwd: string;
 	/** Absent in what versions before Tern saved: those sessions ran in terminals. */
 	renderer?: Renderer;
+	/** The session's `OMP_VSCODE_TERMINAL` and omp process, for a terminal that outlives the extension host. */
+	key?: string;
+	pid?: number;
 }
 
 interface Tracked {
@@ -66,9 +73,17 @@ interface Tracked {
 	/** The session id and omp process id the hook last reported for this terminal. */
 	sessionId?: string;
 	pid?: number;
+	/** The process the terminal or Tern tab started: omp itself, its launcher or wrapper, or a shell. */
+	hostPid?: number;
 	state?: SessionState;
 	/** The hook has written a record for this terminal. */
 	reported: boolean;
+	/** omp is gone while its tab is still open or just closing. The session counts as closed until it is resumed. */
+	ended?: boolean;
+	/** An omp started inside this one, whose reports under this key are ignored. */
+	foreignPid?: number;
+	/** When the reported omp was first found dead while the process that started it lives on. */
+	deadSince?: number;
 	/** Launched by this window and not reported within REPORT_TIMEOUT_MS. */
 	stalled?: boolean;
 	/** When this window launched the terminal; timings in the log are relative to it. */
@@ -79,6 +94,7 @@ interface Tracked {
 
 export interface OpenSession {
 	host: SessionHost;
+	file: string;
 	state?: SessionState;
 	/** Launched and not yet reported by omp, which can take several seconds to boot. */
 	launching: boolean;
@@ -98,6 +114,14 @@ export interface SessionClose {
 	key: string;
 	/** No omp session is left in this window. */
 	last: boolean;
+}
+
+export interface SessionCrash {
+	/** The exit code. 0 when omp died behind its Windows restart launcher, which then ends normally. */
+	code: number;
+	host: SessionHost;
+	sessionFile?: string;
+	cwd: string;
 }
 
 export interface LaunchOptions {
@@ -163,9 +187,8 @@ export class SessionTracker implements vscode.Disposable {
 	private disposed = false;
 	private warnedPty = false;
 	private readonly disposables: vscode.Disposable[] = [];
-	private watcher: fs.FSWatcher | undefined;
-	/** Launch timings, for diagnosing slow session starts. */
-	readonly log = vscode.window.createOutputChannel("OMP", { log: true });
+	private watcher: DirWatcher | undefined;
+	readonly log = log;
 	private restoring = false;
 	private warnedUnreported = false;
 	/** A terminal this window launched with the hook has reported, so this omp loads it. */
@@ -184,17 +207,21 @@ export class SessionTracker implements vscode.Disposable {
 	private readonly closed = new vscode.EventEmitter<SessionClose>();
 	/** Fires for each omp session untracked after it closed. A VS Code shutdown does not fire it. */
 	readonly onDidCloseSession = this.closed.event;
+	private readonly crashed = new vscode.EventEmitter<SessionCrash>();
+	/** Fires when an omp this extension launched crashes, is killed or exits with an error. */
+	readonly onDidCrash = this.crashed.event;
+	private aliveTimer: NodeJS.Timeout | undefined;
 
 	/**
 	 * `hookPath`: the bundled omp extension that reports each terminal's session. `index`
-	 * links a session to the copies its conversation went on in. `isLeased` asks whether
+	 * links a session to the copies its conversation went on in. `lease` asks whether
 	 * another omp process holds any of the given session ids.
 	 */
 	constructor(
 		private readonly ctx: vscode.ExtensionContext,
 		private readonly hookPath: string,
 		private readonly index: SessionIndex,
-		private readonly isLeased: (ids: readonly string[]) => Promise<boolean> = leaseHeld,
+		private readonly lease: (ids: readonly string[]) => Promise<LeaseState> = leaseState,
 	) {}
 
 	async start(): Promise<void> {
@@ -203,24 +230,29 @@ export class SessionTracker implements vscode.Disposable {
 		this.disposables.push(
 			vscode.window.onDidOpenTerminal((t) => void this.notePid(t)),
 			vscode.window.onDidCloseTerminal((t) => this.onTerminalClose(t)),
+			vscode.window.onDidChangeWindowState((s) => {
+				if (s.focused) this.checkAlive();
+			}),
 		);
-		try {
-			this.watcher = fs.watch(dir, (_event, name) => this.onMapDirEvent(dir, name));
-			this.watcher.on("error", () => this.watcher?.close());
-		} catch {
-			// Without a watcher, session switches inside a terminal go unnoticed until the next event.
-		}
+		this.aliveTimer = setInterval(() => this.checkAlive(), ALIVE_CHECK_MS);
+		this.watcher = new DirWatcher(dir, (name) => this.onMapDirEvent(dir, name), { log: (m) => this.log.warn(m) });
 
 		// Terminals survive an extension host restart; re-adopt ours before restoring. A Tern
 		// session's omp ran in the old extension host, so it is gone and restores like the rest.
 		await Promise.all(vscode.window.terminals.map((t) => this.notePid(t)));
+		const stored = this.ctx.workspaceState.get<SavedSession[]>(STATE_KEY) ?? [];
 		for (const terminal of vscode.window.terminals) {
 			const key = envKey(terminal);
-			if (key) this.track(new TerminalHost(terminal), key, "");
+			if (!key) continue;
+			// What it ran before, in case its record is lost or an omp started inside it overwrote it.
+			const before = stored.find((s) => s.key === key);
+			const entry = this.track(new TerminalHost(terminal), key, before?.cwd ?? "", before?.sessionFile);
+			entry.pid = before?.pid;
+			entry.reported = before !== undefined;
 		}
 		this.applyMapDir(dir);
 
-		const saved = await this.locate(this.ctx.workspaceState.get<SavedSession[]>(STATE_KEY) ?? []);
+		const saved = await this.locate(stored);
 		const open = this.openSessions();
 		const toRestore = saved.filter((s) => !open.has(normPath(s.sessionFile)));
 		const mode = vscode.workspace.getConfiguration("omp").get<string>("restoreOnStartup", "always");
@@ -257,7 +289,7 @@ export class SessionTracker implements vscode.Disposable {
 	openSessions(): Map<string, OpenSession> {
 		const out = new Map<string, OpenSession>();
 		for (const t of this.tracked) {
-			if (t.sessionFile) out.set(normPath(t.sessionFile), { host: t.host, state: t.state, launching: !t.reported && !t.stalled });
+			if (t.sessionFile && !t.ended) out.set(normPath(t.sessionFile), { host: t.host, file: t.sessionFile, state: t.state, launching: !t.reported && !t.stalled });
 		}
 		return out;
 	}
@@ -275,7 +307,15 @@ export class SessionTracker implements vscode.Disposable {
 	async open(opts: LaunchOptions): Promise<void> {
 		const existing = opts.sessionFile ? this.running(opts.sessionFile) : undefined;
 		if (!existing) {
-			if (!opts.sessionFile || (await this.confirmResume(opts.sessionFile))) this.launch(opts);
+			if (opts.sessionFile && !(await this.confirmResume(opts.sessionFile))) return;
+			// The new tab replaces the one a dead omp left.
+			const file = opts.sessionFile && normPath(opts.sessionFile);
+			const dead = this.tracked.filter((t) => t.ended && t.sessionFile && normPath(t.sessionFile) === file);
+			this.launch(opts);
+			for (const t of dead) {
+				this.untrack(t);
+				t.host.dispose();
+			}
 			return;
 		}
 		existing.host.show(opts.preserveFocus);
@@ -288,7 +328,8 @@ export class SessionTracker implements vscode.Disposable {
 	/**
 	 * Whether to resume `sessionFile`. omp forks a session another omp process holds into a new
 	 * file, so that takes the user's consent. The check covers the copies its conversation went on
-	 * in, since `--resume` opens the newest. A failed check resumes without asking.
+	 * in, since `--resume` opens the newest. A failed check resumes without asking: at worst omp
+	 * forks, which loses nothing.
 	 */
 	private async confirmResume(sessionFile: string): Promise<boolean> {
 		const info = this.index.find(sessionFile);
@@ -298,7 +339,7 @@ export class SessionTracker implements vscode.Disposable {
 		this.checking.add(key);
 		try {
 			const ids = [info.id, ...this.index.continuations(sessionFile).map((c) => c.id)];
-			if (!(await this.isLeased(ids))) return true;
+			if ((await this.lease(ids)) !== "held") return true;
 			const fork = "Open a fork";
 			const answer = await vscode.window.showWarningMessage(
 				"This session is open in another omp process.",
@@ -385,11 +426,19 @@ export class SessionTracker implements vscode.Disposable {
 				entry.stalled = true;
 				this.changed.fire();
 			});
+			host.onDidExit((code) => {
+				const crashed = code !== 0 || this.leftRecord(entry);
+				this.end(entry);
+				if (crashed) this.crashed.fire({ code, host, sessionFile: entry.sessionFile, cwd: entry.cwd });
+			});
 		}
 		const what = opts.sessionFile ? `${reopen.slice(2)} ${opts.sessionFile}` : opts.args ? "launch request" : "new session";
 		const where = renderer === "tern" ? "Tern tab" : inPanel ? "panel" : "editor";
 		this.log.info(`[${key.slice(0, 8)}] ${what} in ${where}; ${renderer === "tern" ? "tab" : "terminal"} created ${this.since(entry)}`);
-		void host.processId.then((pid) => this.log.info(`[${key.slice(0, 8)}] process ${pid ?? "(none)"} started ${this.since(entry)}`));
+		void host.processId.then((pid) => {
+			entry.hostPid = pid;
+			this.log.info(`[${key.slice(0, 8)}] process ${pid ?? "(none)"} started ${this.since(entry)}`);
+		});
 		this.watchForReport(entry);
 		this.save();
 		this.changed.fire();
@@ -543,18 +592,24 @@ export class SessionTracker implements vscode.Disposable {
 	}
 
 	/**
-	 * `name` is null when the change buffer overflowed and lost the file names. On Windows a burst
-	 * of writes while the extension host is busy does that, so every record is read again.
+	 * `name` is null when events were lost, so every record is read again: the watcher failed for a
+	 * while, or its buffer overflowed. On Windows a burst of writes while the extension host is busy
+	 * does that.
 	 */
-	private onMapDirEvent(dir: string, name: string | Buffer | null): void {
+	private onMapDirEvent(dir: string, name: string | null): void {
 		if (name === null) this.applyMapDir(dir);
-		else if (String(name).endsWith(".json")) this.applyMapFile(path.join(dir, String(name)));
+		else if (name.endsWith(".json")) this.applyMapFile(path.join(dir, name));
 	}
 
 	private applyMapDir(dir: string): void {
-		for (const name of fs.readdirSync(dir)) {
-			if (name.endsWith(".json")) this.applyMapFile(path.join(dir, name));
+		let names: string[];
+		try {
+			names = fs.readdirSync(dir);
+		} catch {
+			// The folder is gone; the watcher waits for it to come back.
+			return;
 		}
+		for (const name of names) if (name.endsWith(".json")) this.applyMapFile(path.join(dir, name));
 	}
 
 	private applyMapFile(file: string): void {
@@ -583,20 +638,34 @@ export class SessionTracker implements vscode.Disposable {
 				const pid = this.pids.get(t);
 				return pid !== undefined && (pid === rec.ppid || pid === rec.pid || pid === rec.launcherPpid);
 			});
+			const holder = terminal && this.tracked.find((t) => t.host instanceof TerminalHost && t.host.terminal === terminal);
+			// A terminal that runs an omp already: this one was started by it, or beside it.
+			if (holder && (!holder.key.startsWith(ADOPTED_PREFIX) || (holder.pid !== undefined && pidAlive(holder.pid)))) return;
+			if (holder) this.untrack(holder);
 			if (terminal) entry = this.track(new TerminalHost(terminal), key, "");
 		}
 		if (!entry) return;
+		if (!this.belongs(entry, rec)) {
+			if (entry.foreignPid !== rec.pid) this.log.info(`[${key.slice(0, 8)}] ignoring the reports of omp ${rec.pid}: it was started inside this session and inherited its key`);
+			entry.foreignPid = rec.pid;
+			return;
+		}
 		if (!entry.reported && entry.launchedAt !== undefined) this.log.info(`[${key.slice(0, 8)}] omp reported (${rec.state ?? "idle"}) ${this.since(entry)}`);
 		entry.reported = true;
 		entry.stalled = false;
+		entry.ended = false;
+		entry.deadSince = undefined;
 		if (!key.startsWith(ADOPTED_PREFIX)) this.hookLoaded = true;
 		entry.sessionId = typeof rec.sessionId === "string" && rec.sessionId ? rec.sessionId : undefined;
-		entry.pid = typeof rec.pid === "number" ? rec.pid : undefined;
+		const pid = typeof rec.pid === "number" ? rec.pid : undefined;
+		const replaced = entry.pid !== pid;
+		entry.pid = pid;
 		const cwd = typeof rec.cwd === "string" ? rec.cwd : entry.cwd;
 		// Hooks older than state reporting write no state; treat those sessions as idle.
 		const state = (rec.state && STATES.includes(rec.state) ? rec.state : "idle") as SessionState;
 		const previous = entry.state;
 		const moved = entry.sessionFile !== rec.sessionFile || entry.cwd !== cwd;
+		if (replaced && !moved) this.save();
 		if (!moved && previous === state) return;
 		entry.sessionFile = rec.sessionFile;
 		entry.cwd = cwd;
@@ -620,11 +689,93 @@ export class SessionTracker implements vscode.Disposable {
 		}
 	}
 
+	/**
+	 * Whether `rec`, found under `entry`'s key, is about the omp of that terminal. An omp started from
+	 * inside a session inherits its `OMP_VSCODE_TERMINAL` and reports under the same key.
+	 */
+	private belongs(entry: Tracked, rec: MapRecord): boolean {
+		const host = this.hostPidOf(entry);
+		if (rec.pid === undefined || rec.pid === entry.pid || rec.pid === host) return true;
+		// The terminal's own omp lives. A restarted one reports only after the old one is gone.
+		if (entry.pid !== undefined && pidAlive(entry.pid)) return false;
+		if (host === undefined) return true;
+		// A tab whose own process ended runs nothing; what still reports outlived it.
+		if (entry.ended && !pidAlive(host)) return false;
+		// omp's parent, or the parent of its Windows restart launcher. A wrapper script around omp can add
+		// more processes between; then this window knows its own launch, since the first report after it is omp's.
+		return rec.ppid === host || rec.launcherPpid === host || entry.launchedAt !== undefined;
+	}
+
+	/** `entry`'s omp is gone and its record is still there: the hook deletes it when omp exits as asked. */
+	private leftRecord(entry: Tracked): boolean {
+		if (entry.pid === undefined || pidAlive(entry.pid)) return false;
+		try {
+			return JSON.parse(fs.readFileSync(path.join(terminalMapDir(), `${entry.key}.json`), "utf8")).pid === entry.pid;
+		} catch {
+			return false;
+		}
+	}
+
+	private hostPidOf(entry: Tracked): number | undefined {
+		return entry.hostPid ?? (entry.host instanceof TerminalHost ? this.pids.get(entry.host.terminal) : undefined);
+	}
+
+	/** Notices omps that died without a word: killed, crashed, or gone with their launcher. */
+	private checkAlive(): void {
+		for (const entry of [...this.tracked]) {
+			if (entry.pid === undefined || entry.ended || this.pendingClose.has(entry) || pidAlive(entry.pid)) continue;
+			// It may have restarted, with the event for its new record lost.
+			this.applyMapFile(path.join(terminalMapDir(), `${entry.key}.json`));
+			if (!this.tracked.includes(entry) || pidAlive(entry.pid)) continue;
+			const id = entry.key.slice(0, 8);
+			if (entry.key.startsWith(ADOPTED_PREFIX)) {
+				this.log.info(`[${id}] omp ${entry.pid} is gone; its shell stays open`);
+				this.untrack(entry);
+				continue;
+			}
+			// omp's launcher starts a new omp for `/restart`, which takes seconds to report.
+			const host = this.hostPidOf(entry);
+			if (host !== undefined && pidAlive(host)) {
+				entry.deadSince ??= Date.now();
+				if (Date.now() - entry.deadSince < REPORT_TIMEOUT_MS) {
+					if (!entry.reported) continue;
+					entry.reported = false;
+					entry.state = entry.workingSince = undefined;
+					this.changed.fire();
+					continue;
+				}
+			}
+			this.log.info(`[${id}] omp ${entry.pid} is gone; its tab stays open`);
+			this.end(entry);
+		}
+	}
+
+	/** omp is gone and its tab stays: the session counts as closed, and resuming it replaces the tab. */
+	private end(entry: Tracked): void {
+		entry.ended = true;
+		entry.state = entry.workingSince = entry.pid = undefined;
+		removeRecord(path.join(terminalMapDir(), `${entry.key}.json`));
+		this.save();
+		this.changed.fire();
+	}
+
 	private onTerminalClose(terminal: vscode.Terminal): void {
 		this.pids.delete(terminal);
 		const entry = this.tracked.find((t) => t.host instanceof TerminalHost && t.host.terminal === terminal);
 		if (!entry || terminal.exitStatus?.reason === vscode.TerminalExitReason.Shutdown) return;
 		this.scheduleUntrack(entry);
+		// VS Code closes the tab whatever the exit code. A terminal the user closes has no code: its process
+		// still ran. The reason does not tell them apart: an editor tab whose process ended counts as
+		// closed by the user (VS Code 1.151). In an adopted shell the code is the shell's.
+		const code = terminal.exitStatus?.code;
+		this.log.info(`[${entry.key.slice(0, 8)}] terminal closed, ${code === undefined ? "omp still running" : `exit code ${code}`}`);
+		if (code === undefined || entry.key.startsWith(ADOPTED_PREFIX)) return;
+		if (!code && !this.leftRecord(entry)) return;
+		this.log.warn(`[${entry.key.slice(0, 8)}] omp ${code ? `exited with code ${code}` : "died"}`);
+		// Closed from now on, so the notice's Resume need not wait for the grace period.
+		entry.ended = true;
+		this.changed.fire();
+		this.crashed.fire({ code, host: entry.host, sessionFile: entry.sessionFile, cwd: entry.cwd });
 	}
 
 	private scheduleUntrack(entry: Tracked): void {
@@ -649,7 +800,9 @@ export class SessionTracker implements vscode.Disposable {
 	private save(): void {
 		if (this.restoring) return;
 		const list: SavedSession[] = [];
-		for (const t of this.tracked) if (t.sessionFile) list.push({ sessionFile: t.sessionFile, cwd: t.cwd, renderer: t.host.renderer });
+		for (const t of this.tracked) {
+			if (t.sessionFile) list.push({ sessionFile: t.sessionFile, cwd: t.cwd, renderer: t.host.renderer, key: t.key, ...(t.pid === undefined ? {} : { pid: t.pid }) });
+		}
 		// Sessions still awaiting the restore prompt go after the open ones.
 		const saved = new Set(list.map((s) => normPath(s.sessionFile)));
 		for (const s of this.pendingRestore) if (!saved.has(normPath(s.sessionFile))) list.push(s);
@@ -659,17 +812,19 @@ export class SessionTracker implements vscode.Disposable {
 	dispose(): void {
 		// Pending removals are dropped on purpose: disposal means the window is going away.
 		this.disposed = true;
+		clearInterval(this.aliveTimer);
 		for (const timer of this.pendingClose.values()) clearTimeout(timer);
 		this.pendingClose.clear();
 		for (const timer of this.reportTimers) clearTimeout(timer);
 		this.reportTimers.clear();
-		this.watcher?.close();
+		this.watcher?.dispose();
 		for (const d of this.disposables) d.dispose();
 		// A Tern session's omp runs in this extension host and ends with it; close its tab too.
 		for (const t of this.tracked) if (t.host instanceof TernHost) t.host.dispose();
 		this.changed.dispose();
 		this.stateChanged.dispose();
 		this.closed.dispose();
+		this.crashed.dispose();
 		this.log.dispose();
 	}
 }

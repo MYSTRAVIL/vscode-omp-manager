@@ -21,6 +21,8 @@ export interface SessionHost {
 	isInView(): boolean;
 	/** It is the session the user last worked in. */
 	isActive(): boolean;
+	/** Closes its tab and ends what runs in it. */
+	dispose(): void;
 }
 
 /** A session in a VS Code terminal. */
@@ -45,5 +47,9 @@ export class TerminalHost implements SessionHost {
 
 	isActive(): boolean {
 		return vscode.window.activeTerminal === this.terminal;
+	}
+
+	dispose(): void {
+		this.terminal.dispose();
 	}
 }

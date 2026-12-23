@@ -4,10 +4,11 @@ import { setTimeout as sleep } from "node:timers/promises";
 import * as vscode from "vscode";
 import { agentDir, normPath } from "./config";
 import type { SessionClose, SessionTracker } from "./tracker";
+import { DirWatcher } from "./watch";
 
 // Launch requests let another program on this machine (omp-remote, for one) start omp in the
 // VS Code window that has a project folder open, or in a new window it opened for the purpose.
-// The README documents the files and the protocol. The focus requests in focusRequests.ts reuse
+// PROTOCOL.md documents the files and the protocol. The focus requests in focusRequests.ts reuse
 // the envelope parser, the exclusive claim, the sweep, the directory watcher, and the launcher.
 
 const HANDLER_FILE = "vscode-launch-handler.json";
@@ -208,11 +209,10 @@ export function consumeEndMarker(dir: string, key: string): boolean {
 
 /**
  * Calls `consider` with the name of every file in `dir` now, and with the name of every file that
- * changes later. It watches before it scans, so a request written in between is not missed. Returns
- * the watcher to close, or undefined when the directory cannot be watched: then only the requests
- * present now are considered.
+ * changes later. It watches before it scans, so a request written in between is not missed. Dispose
+ * the watcher it returns.
  */
-export function watchRequests(dir: string, consider: (name: string) => void): fs.FSWatcher | undefined {
+export function watchRequests(dir: string, consider: (name: string) => void, log: (message: string) => void): DirWatcher {
 	const scan = () => {
 		let names: string[];
 		try {
@@ -222,13 +222,7 @@ export function watchRequests(dir: string, consider: (name: string) => void): fs
 		}
 		for (const name of names) consider(name);
 	};
-	let watcher: fs.FSWatcher | undefined;
-	try {
-		watcher = fs.watch(dir, (_event, name) => (name ? consider(String(name)) : scan()));
-		watcher.on("error", () => watcher?.close());
-	} catch {
-		// Without a watcher, only requests present at activation are taken.
-	}
+	const watcher = new DirWatcher(dir, (name) => (name === null ? scan() : consider(name)), { log });
 	scan();
 	return watcher;
 }
@@ -282,7 +276,7 @@ export function findLauncher(): string | undefined {
 
 /** Takes launch requests for this window's folders and runs omp for them. Local windows only. */
 export class LaunchRequestHandler implements vscode.Disposable {
-	private watcher: fs.FSWatcher | undefined;
+	private watcher: DirWatcher | undefined;
 	private readonly disposables: vscode.Disposable[] = [];
 	/** This window was opened for a launch request. Kept in memory only, so a reload forgets it. */
 	private openedForRequest = false;
@@ -317,7 +311,7 @@ export class LaunchRequestHandler implements vscode.Disposable {
 		}
 		sweep(dir);
 		this.disposables.push(this.tracker.onDidCloseSession((close) => this.onSessionClose(dir, close)));
-		this.watcher = watchRequests(dir, (name) => this.consider(dir, name));
+		this.watcher = watchRequests(dir, (name) => this.consider(dir, name), (m) => this.tracker.log.warn(m));
 	}
 
 	private consider(dir: string, name: string): void {
@@ -354,7 +348,7 @@ export class LaunchRequestHandler implements vscode.Disposable {
 	}
 
 	dispose(): void {
-		this.watcher?.close();
+		this.watcher?.dispose();
 		for (const d of this.disposables) d.dispose();
 	}
 }

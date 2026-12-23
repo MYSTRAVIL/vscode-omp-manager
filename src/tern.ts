@@ -164,9 +164,12 @@ export class TernHost implements SessionHost, vscode.Disposable {
 	private readonly closed = new vscode.EventEmitter<void>();
 	/**
 	 * Fires when the tab closes. An omp that exits with an error leaves the tab open with its last
-	 * output, so the session stays open and restores, as a VS Code terminal does.
+	 * output, unlike in a VS Code terminal, whose tab closes on any exit code.
 	 */
 	readonly onDidClose = this.closed.event;
+	private readonly exit = new vscode.EventEmitter<number>();
+	/** omp exited, with this code. The tab stays open, except after 0. */
+	readonly onDidExit = this.exit.event;
 	private readonly reopen = new vscode.EventEmitter<void>();
 	/** The user asked to open this session in a VS Code terminal instead (Tern could not draw it). */
 	readonly onDidRequestTerminal = this.reopen.event;
@@ -382,6 +385,7 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 	private onExit(exitCode: number): void {
 		if (this.disposed) return;
 		// A clean exit (`/exit`, Ctrl+D) closes the tab, as a VS Code terminal does; a failure stays readable.
+		this.exit.fire(exitCode);
 		if (exitCode === 0 && !this.failed) {
 			this.panel.dispose();
 			return;
@@ -397,6 +401,7 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 		this.closed.fire();
 		for (const d of this.disposables) d.dispose();
 		this.closed.dispose();
+		this.exit.dispose();
 		this.reopen.dispose();
 		this.failure.dispose();
 	}

@@ -4,13 +4,13 @@ import { normPath } from "./config";
 import { FocusRequestHandler } from "./focusRequests";
 import type { Renderer } from "./hosts";
 import { LaunchRequestHandler } from "./launchRequests";
-import { leaseHeld } from "./lease";
+import { leaseState } from "./lease";
 import { SessionIndex, type SessionInfo } from "./sessions";
 import { systemNotify } from "./systemNotify";
-import { SessionTracker, type StateChange } from "./tracker";
+import { type SessionCrash, SessionTracker, type StateChange } from "./tracker";
 import { UsageService } from "./usage";
 import { UsageMonitor } from "./usageMonitor";
-import { OmpViewProvider, workspaceSessions } from "./views";
+import { listedFolders, OmpViewProvider, workspaceSessions } from "./views";
 
 /** What `data-vscode-context` on a session row passes to its context menu commands. */
 interface SessionContext {
@@ -24,7 +24,7 @@ function sessionFileOf(arg: SessionContext | undefined): string | undefined {
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
 	const activatedAt = Date.now();
-	const index = new SessionIndex();
+	const index = new SessionIndex({ first: listedFolders });
 	const usage = new UsageService();
 	const tracker = new SessionTracker(context, context.asAbsolutePath("out/hook/vscode-session-restore.js"), index);
 
@@ -91,6 +91,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		});
 	};
 
+	// A Tern tab in view says itself that omp exited; it closes only after 0.
+	const reportCrash = ({ code, host, sessionFile, cwd }: SessionCrash) => {
+		if (code && host.renderer === "tern" && vscode.window.state.focused && host.isInView()) return;
+		const title = sessionFile && index.find(sessionFile)?.title;
+		const what = code ? `omp exited with code ${code}` : "omp stopped unexpectedly";
+		const text = title ? `${what} in "${title}"` : what;
+		void vscode.window.showErrorMessage(text, ...(sessionFile ? ["Resume"] : []), "Show Log").then((choice) => {
+			if (choice === "Resume") void tracker.open({ sessionFile, cwd, renderer: host.renderer });
+			else if (choice) tracker.log.show();
+		});
+	};
+
 	// Cycles through waiting sessions in open order, starting after the active one. A Tern tab
 	// that is the active editor counts before the active terminal, which stays set while files have focus.
 	const focusNextWaiting = () => {
@@ -111,6 +123,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		view,
 		new UsageMonitor(usage, context.globalState),
 		tracker.onDidChangeState(notify),
+		tracker.onDidCrash(reportCrash),
+		// A running session the watcher missed is listed all the same.
+		tracker.onDidChange(() => {
+			for (const { file } of tracker.openSessions().values()) index.note(file);
+		}),
 		vscode.commands.registerCommand("omp.focusNextWaiting", focusNextWaiting),
 		vscode.window.registerWebviewViewProvider("omp.main", view),
 		vscode.commands.registerCommand("omp.newSession", () => newSession()),
@@ -119,7 +136,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		vscode.commands.registerCommand("omp.newSessionInTern", () => newSession("tern")),
 		vscode.commands.registerCommand("omp.newSessionInTerminal", () => newSession("terminal")),
 		vscode.commands.registerCommand("omp.refresh", () => {
-			view.refreshSessions(true);
+			void index.rescan().then(() => view.refreshSessions(true));
 			return usage.refresh();
 		}),
 		vscode.commands.registerCommand("omp.resumeSession", async () => {
@@ -161,17 +178,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				return;
 			}
 			const info = index.find(file);
-			if (info && (await leaseHeld([info.id]))) {
+			const lease = info ? await leaseState([info.id]) : "unknown";
+			if (lease === "held") {
 				void vscode.window.showWarningMessage("An omp in another window or terminal is running this session. Close it before deleting the session.");
 				return;
 			}
 			const title = info?.title ?? file;
-			const ok = await vscode.window.showWarningMessage(
-				`Delete "${title}"?`,
-				{ modal: true, detail: "The session file and its subagent transcripts move to the trash." },
-				"Delete",
-			);
-			if (ok !== "Delete") return;
+			const what = "The session file and its subagent transcripts move to the trash.";
+			const [detail, button] =
+				lease === "free"
+					? [what, "Delete"]
+					: [`Could not check whether an omp in another window or terminal is running this session. Delete it only if none is.\n\n${what}`, "Delete Anyway"];
+			const ok = await vscode.window.showWarningMessage(`Delete "${title}"?`, { modal: true, detail }, button);
+			if (ok !== button) return;
 			// Subagent transcripts live in a sibling directory named like the file without `.jsonl`.
 			const dir = file.replace(/\.jsonl$/, "");
 			for (const target of [file, dir]) {
@@ -197,7 +216,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		await launchRequests.start();
 	}
 
-	if (vscode.workspace.getConfiguration("omp").get<boolean>("focusOnStartup", true)) {
+	if (vscode.workspace.getConfiguration("omp").get<boolean>("focusOnStartup", false)) {
 		void vscode.commands.executeCommand("workbench.view.extension.omp");
 	}
 }

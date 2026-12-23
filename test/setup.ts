@@ -25,9 +25,10 @@ const stub = {
 	// Tests replace executeCommand to record the commands run.
 	commands: { executeCommand: async (_command: string): Promise<unknown> => undefined },
 	StatusBarAlignment: { Left: 1, Right: 2 },
+	TerminalExitReason: { Unknown: 0, Shutdown: 1, Process: 2, User: 3, Extension: 4 },
 	// Tests replace showWarningMessage to answer prompts.
 	window: {
-		createOutputChannel: () => ({ info() {}, warn() {}, dispose() {} }),
+		createOutputChannel: () => ({ info() {}, warn() {}, error() {}, show() {}, dispose() {} }),
 		createStatusBarItem: () => ({ show() {}, hide() {}, dispose() {} }),
 		showWarningMessage: async (): Promise<string | undefined> => undefined,
 	},

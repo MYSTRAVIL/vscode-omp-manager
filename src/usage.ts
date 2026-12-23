@@ -48,6 +48,8 @@ export interface UsageSnapshot {
 	providers: UsageProvider[];
 	fetchedAt: number;
 	error?: string;
+	/** There is no omp to ask. */
+	missing?: boolean;
 }
 
 const PROVIDER_NAMES: Record<string, string> = {
@@ -282,10 +284,12 @@ export class UsageService implements vscode.Disposable {
 					this.stdout = stdout;
 					resolve({ providers, fetchedAt: Date.now() });
 				} catch (e) {
+					const missing = e instanceof Error && "code" in e && e.code === "ENOENT";
 					resolve({
 						providers: this.snapshot?.providers ?? [],
 						fetchedAt: this.snapshot?.fetchedAt ?? 0,
-						error: e instanceof Error ? e.message.split("\n")[0] : String(e),
+						error: missing ? "omp was not found. Install it or set omp.executable." : e instanceof Error ? e.message.split("\n")[0] : String(e),
+						...(missing ? { missing } : {}),
 					});
 				}
 			};

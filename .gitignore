@@ -2,8 +2,9 @@ node_modules/
 out/
 *.vsix
 out-test/
-memory/
 .env
+memory/
 
 # Maintainer-only: tracked on the private source repo, never published here.
+/docs/
 /CLAUDE.md

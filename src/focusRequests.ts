@@ -5,10 +5,11 @@ import * as vscode from "vscode";
 import { agentDir, launcherEnv } from "./config";
 import { findLauncher, parseEnvelope, sweep, takeMatching, watchRequests } from "./launchRequests";
 import type { SessionTracker } from "./tracker";
+import type { DirWatcher } from "./watch";
 
 // Focus requests let another program on this machine (a session dashboard, for one) bring an omp
 // session's terminal to the front. The window that runs the session shows the terminal and, when
-// the window is in the background, raises itself. The README documents the files and the protocol.
+// the window is in the background, raises itself. PROTOCOL.md documents the files and the protocol.
 
 const FOCUS_DIR = "vscode-focus";
 
@@ -78,7 +79,7 @@ export function raiseWindow(workspace: string): Promise<void> {
 
 /** Takes focus requests for sessions that run in this window and brings them to the front. Local windows only. */
 export class FocusRequestHandler implements vscode.Disposable {
-	private watcher: fs.FSWatcher | undefined;
+	private watcher: DirWatcher | undefined;
 
 	constructor(
 		private readonly tracker: Pick<SessionTracker, "hostOf" | "log">,
@@ -90,7 +91,7 @@ export class FocusRequestHandler implements vscode.Disposable {
 	start(): void {
 		fs.mkdirSync(this.dir, { recursive: true });
 		sweep(this.dir);
-		this.watcher = watchRequests(this.dir, (name) => this.consider(name));
+		this.watcher = watchRequests(this.dir, (name) => this.consider(name), (m) => this.tracker.log.warn(m));
 	}
 
 	private consider(name: string): void {
@@ -115,6 +116,6 @@ export class FocusRequestHandler implements vscode.Disposable {
 	}
 
 	dispose(): void {
-		this.watcher?.close();
+		this.watcher?.dispose();
 	}
 }

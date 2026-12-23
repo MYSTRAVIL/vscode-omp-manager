@@ -1,9 +1,10 @@
 import assert = require("node:assert/strict");
+import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { after, test } from "node:test";
-import { parseSession, SessionIndex } from "../src/sessions";
+import { bucketMayHold, parseSession, SessionIndex } from "../src/sessions";
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "omp-sessions-"));
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -65,6 +66,39 @@ test("parseSession finds a first prompt cut off by the head limit", () => {
 	assert.equal(parse(sessionLines({ prompt: `start ${long}` }))?.title.slice(0, 7), "start x");
 });
 
+/** A session as omp 19.8.6 starts it: a record of `bytes` with the system prompt comes before the first message. */
+function withSystemPrompt(bytes: number, opts: { prompt?: string; id?: string; title?: string }): string {
+	const lines = sessionLines(opts).split("\n");
+	// The record quotes text that looks like a message, escaped as JSON does.
+	const record = JSON.stringify({ type: "committed-head", system: `"role":"user","content":[{"type":"text","text":"no prompt ${"s".repeat(bytes)}` });
+	lines.splice(2, 0, record);
+	return lines.join("\n");
+}
+
+test("parseSession finds the first prompt behind the system prompt omp 19.8.6 writes first", () => {
+	for (const kb of [77, 553]) {
+		const info = parse(withSystemPrompt(kb * 1024, { prompt: "fix the build" }));
+		assert.equal(info?.title, "fix the build", `${kb} KB in`);
+		assert.equal(info?.empty, false);
+	}
+	assert.equal(parse(withSystemPrompt(77 * 1024, {}))?.empty, true, "no prompt yet");
+	// The first read ends inside the prompt.
+	const head = withSystemPrompt(0, { prompt: "" }).length;
+	const cut = parse(withSystemPrompt(16 * 1024 - head - 3, { prompt: "a title that is long enough" }));
+	assert.equal(cut?.title, "a title that is long enough");
+});
+
+test("a later change to a session keeps the prompt found far into the file, without reading that far again", (t) => {
+	const file = writeFile(path.join(tmp, "parse", `${++n}.jsonl`), withSystemPrompt(300 * 1024, { prompt: "fix the build", id: "far" }));
+	const first = parseSession(file, 1000);
+	const readSync = t.mock.method(fs, "readSync");
+	assert.deepEqual(parseSession(file, 2000, first), { ...first, modified: 2000 });
+	assert.equal(readSync.mock.callCount(), 1);
+	// Another session under the same name is not the known one.
+	writeFile(file, withSystemPrompt(77 * 1024, { prompt: "something else", id: "other" }));
+	assert.equal(parseSession(file, 3000, first)?.prompt, "something else");
+});
+
 function nextChange(index: SessionIndex): Promise<void> {
 	return new Promise((resolve, reject) => {
 		const timer = setTimeout(() => reject(new Error("no change event within 5s")), 5000);
@@ -117,6 +151,118 @@ test("SessionIndex follows adds, edits, and deletes, ignoring subagent transcrip
 			["A renamed"],
 		);
 		assert.equal(index.find(b), undefined);
+	} finally {
+		index.dispose();
+	}
+});
+
+test("a sessions folder that appears after start is read by a refresh, and watched from then on", async () => {
+	const root = path.join(tmp, "late");
+	const index = new SessionIndex({ root, debounceMs: 50 });
+	const titles = () => index.list().map((s) => s.title);
+	try {
+		await index.ensure();
+		assert.deepEqual(titles(), []);
+		writeFile(path.join(root, "b", "1.jsonl"), sessionLines({ title: "First ever" }));
+		await index.rescan();
+		assert.deepEqual(titles(), ["First ever"]);
+		const change = nextChange(index);
+		const second = writeFile(path.join(root, "b", "2.jsonl"), sessionLines({ title: "Second" }));
+		fs.utimesSync(second, new Date(), new Date(Date.now() + 60_000));
+		await change;
+		assert.deepEqual(titles(), ["Second", "First ever"]);
+	} finally {
+		index.dispose();
+	}
+});
+
+test("a sessions folder that appears after start is found without a refresh", async () => {
+	const root = path.join(tmp, "late-alone");
+	const index = new SessionIndex({ root, debounceMs: 50 });
+	try {
+		await index.ensure();
+		const change = nextChange(index);
+		writeFile(path.join(root, "b", "1.jsonl"), sessionLines({ title: "First ever" }));
+		await change;
+		assert.deepEqual(index.list().map((s) => s.title), ["First ever"]);
+	} finally {
+		index.dispose();
+	}
+});
+
+test("a running session whose file event was lost is listed once omp reports it", async (t) => {
+	const root = path.join(tmp, "noted");
+	writeFile(path.join(root, "b", "1.jsonl"), sessionLines({ title: "Old" }));
+	// A watcher that never tells of a change.
+	t.mock.method(fs, "watch", () => Object.assign(new EventEmitter(), { close() {} }));
+	const index = new SessionIndex({ root, debounceMs: 50 });
+	try {
+		await index.ensure();
+		const file = path.join(root, "b", "2.jsonl");
+		index.note(file);
+		writeFile(file, sessionLines({ title: "Running" }));
+		const change = nextChange(index);
+		index.note(file);
+		await change;
+		assert.equal(index.list().length, 2);
+		assert.equal(index.find(file)?.file, file);
+	} finally {
+		index.dispose();
+	}
+});
+
+test("a new session is listed while another one is written to without a pause", async () => {
+	const root = path.join(tmp, "busy");
+	const busy = writeFile(path.join(root, "b", "busy.jsonl"), sessionLines({ title: "Busy" }));
+	const index = new SessionIndex({ root, debounceMs: 300, maxWaitMs: 600 });
+	await index.ensure();
+	const writes = setInterval(() => fs.appendFileSync(busy, "{}\n"), 50);
+	try {
+		const change = nextChange(index);
+		writeFile(path.join(root, "b", "new.jsonl"), sessionLines({ title: "New" }));
+		await change;
+	} finally {
+		clearInterval(writes);
+		index.dispose();
+	}
+});
+
+test("omp's bucket names tell which folders they can stand for", () => {
+	const home = path.join(tmp, "home");
+	const app = path.join(home, "Documents", "my.app");
+	assert.equal(bucketMayHold("-Documents-my.app", app, home), true, "from the home folder on");
+	assert.equal(bucketMayHold("-Documents-my.app-packages-core", app, home), true, "a folder in it");
+	assert.equal(bucketMayHold("-Documents-other", app, home), false);
+	assert.equal(bucketMayHold("-Documents", app, home), false, "its parent");
+	const outside = process.platform === "win32" ? "D:\\work\\app" : "/work/app";
+	assert.equal(bucketMayHold(process.platform === "win32" ? "--D--work-app--" : "--work-app--", outside, home), true);
+	assert.equal(bucketMayHold("-anything", home, home), false, "the home folder puts nothing first");
+});
+
+test("the workspace's sessions are ready before the rest of the history is read, and a change tells of the rest", async () => {
+	const root = path.join(tmp, "first");
+	const folder = path.join(os.homedir(), "work", "mine");
+	for (let i = 0; i < 50; i++) writeFile(path.join(root, `-aaa-${i}`, "1.jsonl"), sessionLines({ title: "Other" }));
+	writeFile(path.join(root, "-work-mine", "1.jsonl"), sessionLines({ title: "Mine" }));
+	const index = new SessionIndex({ root, first: () => [folder] });
+	try {
+		const rest = nextChange(index);
+		await index.ready();
+		assert.deepEqual(index.list().map((s) => s.title), ["Mine"]);
+		await rest;
+		assert.equal(index.list().length, 51);
+	} finally {
+		index.dispose();
+	}
+});
+
+test("a workspace without sessions waits for the whole scan instead of looking empty", async () => {
+	const root = path.join(tmp, "first-none");
+	writeFile(path.join(root, "-other", "1.jsonl"), sessionLines({ title: "Other" }));
+	const index = new SessionIndex({ root, first: () => [path.join(os.homedir(), "work", "mine")] });
+	try {
+		await index.ready();
+		assert.equal(index.list().length, 1);
 	} finally {
 		index.dispose();
 	}

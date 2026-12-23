@@ -220,6 +220,20 @@ test("a refresh that cannot start omp shows the error, and the next refresh trie
 	}
 });
 
+test("without an omp to run, the usage view says so instead of showing the spawn error", async () => {
+	const pathVar = process.env.PATH;
+	process.env.PATH = "";
+	const usage = new UsageService();
+	try {
+		await usage.refresh();
+		assert.equal(usage.current?.error, "omp was not found. Install it or set omp.executable.");
+		assert.equal(usage.current?.missing, true);
+	} finally {
+		usage.dispose();
+		process.env.PATH = pathVar;
+	}
+});
+
 test("pools the limits that two or more accounts of one provider share", () => {
 	const week = 7 * 86_400_000;
 	const limit = (label: string, usedPercent: number, resetsAt: number, status = "ok") => ({ label, usedPercent, resetsAt, windowMs: week, status });

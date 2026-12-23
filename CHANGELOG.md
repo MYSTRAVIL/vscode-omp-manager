@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.11.0
+
+- Sessions without a title are listed again. Since omp 19.8.6 the sidebar and Resume Session left out most sessions that `omp -p` or another program started, because omp now writes its system prompt ahead of your first prompt. Open sessions always show, also before their first prompt.
+- A session whose omp was killed or crashed no longer stays "working". It counts as closed after at most 15 seconds, and a click resumes it.
+- When omp crashes, is killed or exits with an error, VS Code says so, with a **Resume** button.
+- An omp started from inside another omp session, for example by an agent, no longer takes over that session's row and its place in the restore list.
+- The session list, status, launch requests and focus requests recover when Windows stops telling the extension about file changes. **OMP: Refresh** reads the sessions again, and the first sessions of a new omp install show without a window reload.
+- The sessions of your workspace show first, before the rest of a long history is read, and a new session shows within 2 seconds however busy the others are.
+- Deleting a session warns when omp cannot say whether another window or terminal runs it, for example with a `.cmd` file as `omp.executable`. Until now it counted as not running.
+- A click on a session counts even when the list changes during the click.
+- Without omp on your `PATH`, the usage view says so and links to the `omp.executable` setting, instead of showing `spawn omp ENOENT`.
+- `omp.focusOnStartup` is now off by default, so VS Code opens on the view you used last. Turn it on to have the OMP sidebar open at every start.
+- A question that an extension blocked or whose approval you denied no longer leaves the session as needing input, and an approval still on screen after the agent stopped keeps showing. The hook now runs on omp-session-core 0.1.6. If you copied `out/hook/vscode-session-restore.js` into your omp extensions directory, copy it again.
+- The files for launch and focus requests are described in [PROTOCOL.md](https://github.com/MYSTRAVIL/vscode-omp-manager/blob/master/PROTOCOL.md) instead of the README.
+
 ## 0.10.1
 
 - `Ctrl+C` in a Tern session copies when text is selected in the tab, as in VS Code's terminal. With nothing selected it goes to omp as before. Until now every `Ctrl+C` went to omp, so with text selected nothing was copied and omp cleared your draft. Tern keeps the selection after a copy, also while you type, so click in the tab before you use `Ctrl+C` for omp again. `Ctrl+Shift+C` still copies.

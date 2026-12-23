@@ -2,7 +2,7 @@
   "name": "omp-manager",
   "displayName": "OMP Session Manager",
   "description": "Oh My Pi sidebar: usage limits, session history, one-click resume, and terminal restore across VS Code restarts.",
-  "version": "0.10.1",
+  "version": "0.11.0",
   "publisher": "mystravil",
   "license": "MIT",
   "repository": {
@@ -393,8 +393,8 @@
           },
           "omp.focusOnStartup": {
             "type": "boolean",
-            "default": true,
-            "description": "Open the OMP sidebar when VS Code starts. VS Code otherwise restores the last active view, so new windows and folders open on Explorer."
+            "default": false,
+            "description": "Open the OMP sidebar when VS Code starts. Off, VS Code restores the last active view, and new windows and folders open on Explorer."
           },
           "omp.closeLaunchedWindow": {
             "type": "boolean",
@@ -501,7 +501,7 @@
           "omp.sessions.showEmpty": {
             "type": "boolean",
             "default": false,
-            "description": "List sessions that have no prompt yet."
+            "description": "List sessions that have no prompt yet. Open sessions always show."
           },
           "omp.sessions.hidePrompts": {
             "type": "array",
@@ -585,7 +585,7 @@
     "package": "vsce package --no-dependencies"
   },
   "devDependencies": {
-    "@mystravil/omp-session-core": "0.1.5",
+    "@mystravil/omp-session-core": "0.1.6",
     "@types/node": "^22.0.0",
     "@types/vscode": "^1.90.0",
     "@vscode/vsce": "^3.2.0",

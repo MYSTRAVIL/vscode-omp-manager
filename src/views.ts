@@ -18,6 +18,9 @@ body { margin: 0; padding: 0; display: flex; flex-direction: column; overflow: h
 button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
 .muted { color: var(--vscode-descriptionForeground); }
 .error { color: var(--vscode-errorForeground); margin: 6px 0; }
+.link { display: block; padding: 0; margin: 6px 0; color: var(--vscode-textLink-foreground); }
+.link:hover { text-decoration: underline; }
+.link:focus-visible { outline: 1px solid var(--vscode-focusBorder); }
 
 section { display: flex; flex-direction: column; min-height: 0; }
 section + section { border-top: 1px solid var(--vscode-sideBarSectionHeader-border, var(--vscode-panel-border, transparent)); }
@@ -197,6 +200,7 @@ function meter(label, used, cls, elapsed, resetsAt, countdown) {
 function renderUsage() {
 	if (!usage) { usageBody.innerHTML = '<div class="muted">Loading usage…</div>'; return; }
 	let html = usage.error ? '<div class="error">' + esc(usage.error) + '</div>' : "";
+	if (usage.missing) html += '<button class="link" data-setting="omp.executable">Open the omp.executable setting</button>';
 	if (!usage.providers.length && !usage.error) html += '<div class="muted">No usage data. Log in with omp first.</div>';
 	const now = Date.now(), shown = new Set();
 	for (const p of usage.providers) {
@@ -227,6 +231,8 @@ function renderUsage() {
 // Collapsed accounts and pools by key: two accounts can share a heading.
 state.providers = state.providers || {};
 usageBody.addEventListener("click", e => {
+	const link = e.target.closest("[data-setting]");
+	if (link) { vscode.postMessage({ type: "setting", id: link.dataset.setting }); return; }
 	const head = e.target.closest(".provider");
 	if (!head) return;
 	const key = head.dataset.provider;
@@ -238,7 +244,7 @@ usageBody.addEventListener("click", e => {
 
 const list = document.getElementById("list");
 const q = document.getElementById("q");
-let items = null, groupBy;
+let items = null, groupBy, elsewhere;
 function group(ms) {
 	const now = new Date();
 	const day = 86400000, start = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
@@ -265,6 +271,13 @@ function groupHtml(key, label, members, detail, cwd) {
 	return headHtml(key, label, members.length, collapsed, cwd) + (collapsed ? "" : members.map(s => rowHtml(s, detail(s))).join(""));
 }
 let searching = false;
+// The rows on screen. While a row is pressed they stay, and "stale" remembers a redraw that came
+// meanwhile: a click only counts on an element that is still there when the press ends.
+let drawn = null, pressed = false, stale = false;
+function release() {
+	// After the click, which comes right after the release.
+	if (pressed) setTimeout(() => { pressed = false; if (stale) renderSessions(); });
+}
 function rowHtml(s, detail) {
 	const ctx = { webviewSection: "session", file: s.file, id: s.id, sessionOpen: !!s.state, preventDefaultContextMenuItems: true };
 	return '<button class="item" tabindex="-1" data-file="' + esc(s.file) + '" data-vscode-context="' + esc(JSON.stringify(ctx)) + '"'
@@ -273,12 +286,19 @@ function rowHtml(s, detail) {
 		+ '<span class="title">' + esc(s.title) + (detail ? '<span class="detail muted">' + esc(detail) + '</span>' : "") + '</span>'
 		+ '<span class="time muted">' + ago(s.time) + '</span></button>';
 }
+function draw(html) {
+	if (html === drawn) return false;
+	list.innerHTML = drawn = html;
+	return true;
+}
 function renderSessions() {
-	if (items === null) { list.innerHTML = '<div class="muted">Loading…</div>'; return; }
+	if (pressed) { stale = true; return; }
+	stale = false;
+	if (items === null) { draw('<div class="muted">Loading…</div>'); return; }
 	const needle = q.value.trim().toLowerCase();
 	searching = !!needle;
 	const matched = needle ? items.filter(s => (s.title + " " + s.detail).toLowerCase().includes(needle)) : items;
-	if (!matched.length) { list.innerHTML = '<div class="muted">' + (items.length ? "No matching sessions" : "No sessions yet") + '</div>'; return; }
+	if (!matched.length) { draw('<div class="muted">' + (items.length ? "No matching sessions" : elsewhere ? "No sessions in this workspace" : "No sessions yet") + '</div>'); return; }
 	// Open sessions lead; the rest keep their order inside their group. Only matched rows are
 	// grouped, so a group the search empties loses its header too.
 	const open = [], groups = new Map();
@@ -299,7 +319,7 @@ function renderSessions() {
 			? groupHtml("folder:" + label, label, members, () => "", members[0].cwd)
 			: groupHtml(groupBy + ":" + label, label, members, s => s.detail);
 	}
-	list.innerHTML = html;
+	if (!draw(html)) return;
 	const rows = navRows();
 	const again = focused === null ? undefined : rows.find(r => (r.classList.contains("item") ? "f:" + r.dataset.file : "g:" + r.dataset.group) === focused);
 	// One row is tabbable (roving tabindex); arrows move between rows and group headers.
@@ -313,6 +333,11 @@ function focusRow(row) {
 	row.focus();
 }
 document.getElementById("new").addEventListener("click", () => vscode.postMessage({ type: "new" }));
+list.addEventListener("pointerdown", e => { if (e.button === 0) pressed = true; });
+list.addEventListener("keydown", e => { if (e.key === " ") pressed = true; });
+for (const type of ["pointerup", "pointercancel", "keyup", "blur"]) window.addEventListener(type, release);
+// A press released outside the sidebar.
+list.addEventListener("pointermove", e => { if (!e.buttons) release(); });
 list.addEventListener("click", e => {
 	const add = e.target.closest(".gnew");
 	if (add) { vscode.postMessage({ type: "new", cwd: add.dataset.cwd }); return; }
@@ -324,6 +349,7 @@ list.addEventListener("click", e => {
 		if (state.groups[key]) delete state.groups[key];
 		else state.groups[key] = true;
 		vscode.setState(state);
+		pressed = false;
 		renderSessions();
 		return;
 	}
@@ -367,7 +393,7 @@ list.addEventListener("scroll", () => {
 
 window.addEventListener("message", e => {
 	if (e.data.type === "usage") { ({ snapshot: usage, pools, warnPercent, resetDisplay, showPace } = e.data); renderUsage(); }
-	else if (e.data.type === "sessions") { ({ items, groupBy } = e.data); renderSessions(); }
+	else if (e.data.type === "sessions") { ({ items, groupBy, elsewhere } = e.data); renderSessions(); }
 });
 setInterval(() => { renderUsage(); renderSessions(); }, 60000);
 renderUsage();
@@ -398,16 +424,21 @@ function folderLabel(folder: vscode.WorkspaceFolder | undefined, rel: string, ro
 	return roots > 1 ? path.join(folder.name, rel) : rel;
 }
 
+/** The folders whose sessions are listed, or none when every session is. */
+export function listedFolders(): string[] {
+	if (vscode.workspace.getConfiguration("omp").get<string>("sessions.scope", "workspace") === "all") return [];
+	return vscode.workspace.workspaceFolders?.flatMap((f) => worktreeFolders(f.uri.fsPath)) ?? [];
+}
+
 /**
  * The sessions to list: started in or under the open workspace folders or the same folders in
  * their repositories' other git worktrees (every session with scope "all" or when no folder is
- * open), empty ones only with showEmpty, ones whose first prompt matches hidePrompts only when
- * `open` (keyed by normPath) has them, newest first by sortBy.
+ * open), newest first by sortBy. Empty ones, without showEmpty, and ones whose first prompt matches
+ * hidePrompts are left out unless `open` (keyed by normPath) has them.
  */
 export function workspaceSessions(index: SessionIndex, open: ReadonlyMap<string, unknown>): SessionInfo[] {
 	const config = vscode.workspace.getConfiguration("omp");
-	const all = config.get<string>("sessions.scope", "workspace") === "all";
-	const folders = all ? [] : (vscode.workspace.workspaceFolders?.flatMap((f) => worktreeFolders(f.uri.fsPath)) ?? []);
+	const folders = listedFolders();
 	const showEmpty = config.get<boolean>("sessions.showEmpty", false);
 	const hide: RegExp[] = [];
 	for (const pattern of config.get<string[]>("sessions.hidePrompts", [])) {
@@ -421,9 +452,8 @@ export function workspaceSessions(index: SessionIndex, open: ReadonlyMap<string,
 		.list()
 		.filter(
 			({ prompt, empty, cwd, file }) =>
-				(showEmpty || !empty) &&
 				(!folders.length || folders.some((f) => isWithin(cwd, f))) &&
-				(prompt === undefined || !hide.some((re) => re.test(prompt)) || open.has(normPath(file))),
+				(((showEmpty || !empty) && (prompt === undefined || !hide.some((re) => re.test(prompt)))) || open.has(normPath(file))),
 		);
 	// The index lists by modified time already.
 	if (config.get<string>("sessions.sortBy", "modified") === "created") sessions.sort((a, b) => b.created - a.created);
@@ -468,6 +498,7 @@ export class OmpViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
 				this.postUsage();
 				this.refreshSessions(true);
 			} else if (m?.type === "new") this.onNew(typeof m.cwd === "string" ? m.cwd : undefined);
+			else if (m?.type === "setting") void vscode.commands.executeCommand("workbench.action.openSettings", m.id);
 			else if (m?.type === "open" && typeof m.file === "string") this.open(m.file);
 		});
 		view.onDidChangeVisibility(() => {
@@ -513,7 +544,7 @@ export class OmpViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
 		}
 		this.sessionsDirty = false;
 		// The first call waits for the initial scan, which yields to the extension host as it goes.
-		void this.index.ensure().then(() => this.postSessions());
+		void this.index.ready().then(() => this.postSessions());
 	}
 
 	private postSessions(): void {
@@ -537,7 +568,9 @@ export class OmpViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
 			if (groupBy === "folder") item.folder = folderLabel(folder, rel, folders.length);
 			items.push(item);
 		}
-		void this.view.webview.postMessage({ type: "sessions", items, groupBy });
+		// Nothing listed, though there are sessions of other folders.
+		const elsewhere = listedFolders().length > 0 && this.index.list().length > 0;
+		void this.view.webview.postMessage({ type: "sessions", items, groupBy, elsewhere });
 	}
 
 	private open(file: string): void {

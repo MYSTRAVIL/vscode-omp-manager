@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { afterEach, test } from "node:test";
 import * as vscode from "vscode";
 import { type SessionHost, TerminalHost, wantedRenderer } from "../src/hosts";
-import { anyHeld, leaseHeld } from "../src/lease";
+import { type LeaseState, leaseState, readLease } from "../src/lease";
 import { SessionIndex, type SessionInfo } from "../src/sessions";
 import { type LaunchOptions, SessionTracker } from "../src/tracker";
 
@@ -34,20 +34,20 @@ afterEach(() => {
 /** The terminal of the session the hook reported for `sessionId` or `pid`. */
 const terminalOf = (t: SessionTracker, sessionId: string, pid: number) => (t.hostOf(sessionId, pid) as TerminalHost | undefined)?.terminal;
 
-/** A tracker whose lease check is `isLeased` and whose launches are recorded instead of run. */
-function tracker(isLeased: (ids: readonly string[]) => Promise<boolean>) {
+/** A tracker whose lease check is `lease` and whose launches are recorded instead of run. */
+function tracker(lease: (ids: readonly string[]) => Promise<LeaseState>) {
 	const asked: (readonly string[])[] = [];
 	const launched: LaunchOptions[] = [];
 	const t = new SessionTracker({} as vscode.ExtensionContext, "hook.ts", index, (ids) => {
 		asked.push(ids);
-		return isLeased(ids);
+		return lease(ids);
 	});
 	Object.assign(t, { launch: (opts: LaunchOptions) => launched.push(opts) });
 	return { t, asked, launched };
 }
 
 test("resuming a session another omp holds asks first, and Cancel launches nothing", async () => {
-	const { t, asked, launched } = tracker(async () => true);
+	const { t, asked, launched } = tracker(async () => "held");
 	await t.open({ sessionFile: OLD, cwd: "C:\\work" });
 	assert.deepEqual(asked, [["old-id", "new-id"]], "asks about the file and the copies it went on in");
 	assert.equal(prompts.length, 1);
@@ -59,21 +59,23 @@ test("resuming a session another omp holds asks first, and Cancel launches nothi
 });
 
 test("Open a fork resumes a held session as before", async () => {
-	const { t, launched } = tracker(async () => true);
+	const { t, launched } = tracker(async () => "held");
 	answer = "Open a fork";
 	await t.open({ sessionFile: NEW, cwd: "C:\\work", location: "panel" });
 	assert.deepEqual(launched, [{ sessionFile: NEW, cwd: "C:\\work", location: "panel" }]);
 });
 
 test("a session no other omp holds, or whose lease check failed, resumes without a prompt", async () => {
-	const { t, launched } = tracker(async () => false);
-	await t.open({ sessionFile: OLD });
-	assert.equal(prompts.length, 0);
-	assert.deepEqual(launched, [{ sessionFile: OLD }]);
+	for (const state of ["free", "unknown"] as const) {
+		const { t, launched } = tracker(async () => state);
+		await t.open({ sessionFile: OLD });
+		assert.equal(prompts.length, 0);
+		assert.deepEqual(launched, [{ sessionFile: OLD }]);
+	}
 });
 
 test("a session missing from the index and a new session launch without a lease check", async () => {
-	const { t, asked, launched } = tracker(async () => true);
+	const { t, asked, launched } = tracker(async () => "held");
 	await t.open({ sessionFile: "C:\\s\\unlisted.jsonl" });
 	await t.open({ cwd: "C:\\work" });
 	assert.deepEqual(asked, []);
@@ -83,43 +85,44 @@ test("a session missing from the index and a new session launch without a lease 
 
 test("a second click during the lease check launches once", async () => {
 	// lib is ES2022, which has no Promise.withResolvers.
-	let release!: (held: boolean) => void;
-	const lease = new Promise<boolean>((resolve) => (release = resolve));
+	let release!: (state: LeaseState) => void;
+	const lease = new Promise<LeaseState>((resolve) => (release = resolve));
 	const { t, launched } = tracker(() => lease);
 	const first = t.open({ sessionFile: OLD });
 	await t.open({ sessionFile: OLD });
-	release(false);
+	release("free");
 	await first;
 	assert.equal(launched.length, 1);
 });
 
-test("anyHeld reads omp 18.16.0 lease output and rejects anything else", () => {
-	const out = '{"held":["01a1a08a-9539-7185-8d1d-27be486a41d9"],"unknown":[]}\n';
-	assert.equal(anyHeld(out, ["other", "01a1a08a-9539-7185-8d1d-27be486a41d9"]), true);
-	assert.equal(anyHeld(out, ["other"]), false);
-	assert.equal(anyHeld('{"held":[],"unknown":[]}', ["other"]), false);
-	assert.throws(() => anyHeld("error: Unknown action lease", ["x"]), "an omp without the lease action");
-	assert.throws(() => anyHeld("{}", ["x"]));
+test("readLease reads omp 18.16.0 lease output and rejects anything else", () => {
+	const out = '{"held":["01a1a08a-9539-7185-8d1d-27be486a41d9"],"unknown":["busy"]}\n';
+	assert.equal(readLease(out, ["busy", "01a1a08a-9539-7185-8d1d-27be486a41d9"]), "held");
+	assert.equal(readLease(out, ["other"]), "free");
+	assert.equal(readLease(out, ["other", "busy"]), "unknown", "omp could not tell");
+	assert.equal(readLease('{"held":[],"unknown":[]}', ["other"]), "free");
+	assert.throws(() => readLease("error: Unknown action lease", ["x"]), "an omp without the lease action");
+	assert.throws(() => readLease("{}", ["x"]));
 });
 
-test("leaseHeld answers false when omp cannot run", async () => {
+test("a lease is unknown, not free, when omp cannot run", async () => {
 	const pathVar = process.env.PATH;
 	process.env.PATH = "";
 	try {
-		assert.equal(await leaseHeld(["x"]), false);
+		assert.equal(await leaseState(["x"]), "unknown");
 	} finally {
 		process.env.PATH = pathVar;
 	}
 });
 
-test("leaseHeld answers false when omp is a .cmd file, which Node refuses to spawn", { skip: process.platform !== "win32" }, async () => {
+test("a lease is unknown when omp is a .cmd file, which Node refuses to spawn", { skip: process.platform !== "win32" }, async () => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-lease-"));
 	const { PATH: pathVar, PATHEXT: pathExt } = process.env;
 	fs.writeFileSync(path.join(dir, "omp.cmd"), "@echo {}\r\n");
 	process.env.PATH = dir;
 	process.env.PATHEXT = ".CMD";
 	try {
-		assert.equal(await leaseHeld(["x"]), false);
+		assert.equal(await leaseState(["x"]), "unknown");
 	} finally {
 		process.env.PATH = pathVar;
 		process.env.PATHEXT = pathExt;
@@ -334,8 +337,8 @@ test("the saved list keeps each session's renderer, and restore reopens it there
 	inner.track(new TerminalHost({ name: "t" } as vscode.Terminal), "key-v", "C:\\b", NEW);
 	inner.save();
 	assert.deepEqual(saved, [
-		{ sessionFile: OLD, cwd: "C:\\a", renderer: "tern" },
-		{ sessionFile: NEW, cwd: "C:\\b", renderer: "terminal" },
+		{ sessionFile: OLD, cwd: "C:\\a", renderer: "tern", key: "key-t" },
+		{ sessionFile: NEW, cwd: "C:\\b", renderer: "terminal", key: "key-v" },
 	]);
 
 	const fresh = new SessionTracker(ctx, "hook.ts", index);
