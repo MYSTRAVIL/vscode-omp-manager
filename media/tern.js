@@ -46,7 +46,12 @@ function focus() {
 	}
 	surface?.focus();
 }
-window.addEventListener("focus", focus);
+const postFocused = (/** @type {boolean} */ focused) => post({ type: "focused", focused });
+window.addEventListener("focus", () => {
+	focus();
+	postFocused(true);
+});
+window.addEventListener("blur", () => postFocused(false));
 
 // ---- Keys ----
 
@@ -240,3 +245,4 @@ window.addEventListener("message", (e) => {
 });
 
 post({ type: "ready" });
+postFocused(document.hasFocus());

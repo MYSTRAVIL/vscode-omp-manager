@@ -72,6 +72,23 @@ export function parseTitles(text: string): { titles: string[]; rest: string } {
 const KEYBOARD_QUERY = "\x1b[?u";
 const KEYBOARD_REPLY = "\x1b[?0u";
 
+// Tern reports focus to omp (DECSET 1004) only while it draws a frame, and a tab that another tab hides
+// draws none. That tab's omp would go on as focused, and what it finishes there would count as seen. So
+// the page tells the host its focus, and the host reports it as well; a repeated report changes nothing.
+const FOCUS_IN = "\x1b[I";
+const FOCUS_OUT = "\x1b[O";
+
+/**
+ * What `text` does to focus reporting: `on` when it turns it on or off (the last one counts), undefined
+ * when it does neither, and the tail to prepend to the next chunk when a sequence is cut off at the end.
+ */
+export function findFocusMode(text: string): { on: boolean | undefined; rest: string } {
+	let on: boolean | undefined;
+	for (const m of text.matchAll(/\x1b\[\?([\d;]+)([hl])/g)) if (m[1].split(";").includes("1004")) on = m[2] === "h";
+	const tail = text.slice(Math.max(0, text.lastIndexOf("\x1b")));
+	return { on, rest: /^\x1b(?:\[(?:\?[\d;]{0,32})?)?$/.test(tail) ? tail : "" };
+}
+
 // ConPTY starts by asking the terminal what it is (`CSI c`) and holds omp's first output back for 3 s
 // when nothing answers; an embedded Tern drops this answer too. The reply is the one VS Code's own
 // terminal gives. omp's later `CSI c` stay unanswered: omp takes that answer to mean that Tern's
@@ -179,6 +196,11 @@ export class TernHost implements SessionHost, vscode.Disposable {
 	private outTimer: NodeJS.Timeout | undefined;
 	private titleRest = "";
 	private queryRest = "";
+	private focusRest = "";
+	/** omp wants focus reports. */
+	private focusReports = false;
+	/** The page has the keyboard focus; undefined until it says so. */
+	private focused: boolean | undefined;
 	private readonly decoder = new TextDecoder();
 	private readonly encoder = new TextEncoder();
 	private readonly disposables: vscode.Disposable[] = [];
@@ -295,6 +317,10 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 			case "input":
 				if (m.data instanceof Uint8Array && this.proc && !this.procExited) this.proc.write(pasteLineBreaks(this.decoder.decode(m.data, { stream: true })));
 				break;
+			case "focused":
+				this.focused = m.focused === true;
+				this.reportFocus();
+				break;
 			case "openUrl":
 				if (typeof m.url === "string") void this.openLink(m.url);
 				break;
@@ -382,6 +408,10 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 		});
 	}
 
+	private reportFocus(): void {
+		if (this.focusReports && this.focused !== undefined && !this.procExited) this.proc?.write(this.focused ? FOCUS_IN : FOCUS_OUT);
+	}
+
 	private output(data: string): void {
 		const { titles, rest } = parseTitles(this.titleRest + data);
 		this.titleRest = rest;
@@ -391,6 +421,13 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 		const query = findKeyboardQuery(this.queryRest + data);
 		this.queryRest = query.rest;
 		if (query.found && !this.procExited) this.proc?.write(KEYBOARD_REPLY);
+		const focus = findFocusMode(this.focusRest + data);
+		this.focusRest = focus.rest;
+		if (focus.on !== undefined) {
+			this.focusReports = focus.on;
+			// The state at once, as VS Code's terminal does; Tern reports only the next change.
+			this.reportFocus();
+		}
 		this.outbox += data;
 		this.outTimer ??= setTimeout(() => this.flush(), OUTPUT_BATCH_MS);
 	}

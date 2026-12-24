@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { mergeEnv } from "../src/config";
-import { findKeyboardQuery, parseTitles, pasteLineBreaks, splitLocation, ternChatWidth } from "../src/tern";
+import { findFocusMode, findKeyboardQuery, parseTitles, pasteLineBreaks, splitLocation, ternChatWidth } from "../src/tern";
 import { checkAsset, olderVersion } from "../src/ternAssets";
 
 test("window titles come from OSC 0 and 2 with either terminator, the last one wins", () => {
@@ -29,6 +29,18 @@ test("omp's kitty keyboard query is found once, also when a chunk ends inside it
 	const first = findKeyboardQuery("\x1b[?2004h\x1b[?");
 	assert.equal(first.found, false);
 	assert.equal(findKeyboardQuery(`${first.rest}u\x1b[c`).found, true);
+});
+
+test("focus reporting follows omp's last request, also in a list of modes or cut off by a chunk", () => {
+	assert.equal(findFocusMode("\x1b[c\x1b[?1004h\x1b[?9001h").on, true);
+	assert.equal(findFocusMode("\x1b[?1004h text \x1b[?1002;1004l").on, false, "the last one counts");
+	assert.deepEqual(findFocusMode("\x1b[?2004h\x1b[?10040h"), { on: undefined, rest: "" }, "other modes leave it as it is");
+	for (const cut of [1, 2, 3, 5, 7]) {
+		const first = findFocusMode(`text${"\x1b[?1004h".slice(0, cut)}`);
+		assert.equal(first.on, undefined);
+		const second = findFocusMode(`${first.rest}${"\x1b[?1004h".slice(cut)}more`);
+		assert.deepEqual(second, { on: true, rest: "" }, `cut after ${cut}`);
+	}
 });
 
 test("a multi-line paste reaches omp with carriage returns, and only pastes change", () => {

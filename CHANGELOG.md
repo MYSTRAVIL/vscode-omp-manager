@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.14.1
+
+- A Tern tab that you leave for another tab now tells omp that it lost the focus. Until now omp often kept such a tab as focused, so programs that mark a session as read when you look at it marked it while it was hidden. A new Tern session also knows at once whether it has the focus.
+
 ## 0.14.0
 
 - Click a limit in the usage view, such as "Fable week", to fold it to one line with its verdict and percent. Click again to open it. Folded limits are remembered.
