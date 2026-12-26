@@ -2,7 +2,7 @@
   "name": "omp-manager",
   "displayName": "OMP Session Manager",
   "description": "Oh My Pi sidebar: usage limits, session history, one-click resume, and terminal restore across VS Code restarts.",
-  "version": "0.14.1",
+  "version": "0.15.0",
   "publisher": "mystravil",
   "license": "MIT",
   "repository": {
@@ -467,7 +467,7 @@
           "omp.usage.showPace": {
             "type": "boolean",
             "default": true,
-            "description": "Mark where each meter would be at an even pace through its window, and say whether usage lasts until the reset. Off, only a limit that runs out before its reset or is used up says so."
+            "description": "Mark where each meter would be at an even pace through its window, and say how far usage is under or over that pace. Off, only a limit that runs out before its reset or is used up says so."
           },
           "omp.usage.accountNames": {
             "type": "object",

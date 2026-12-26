@@ -4,7 +4,7 @@ A VS Code sidebar for [Oh My Pi](https://github.com/can1357/oh-my-pi) (`omp`), t
 
 <img src="media/screenshot.png" alt="The OMP sidebar: usage meters for Claude and Codex with a row for each Claude account and the saved resets, and the session list grouped by Open, Today, and Yesterday" width="340">
 
-- **Usage limits.** Shows the output of `omp usage`: a meter for each limit, whether it lasts until its reset or when it runs out, and the time of the reset. With two or more accounts of one provider, the meter counts them together and each account has a row under it; the dot marks the account in use. Click a limit to fold it to one line. Lists your saved resets and when they expire. Optional status bar item and a warning when a limit gets close.
+- **Usage limits.** Shows the output of `omp usage`: a meter for each limit, how far usage is under or over an even pace or when the limit runs out, and the time of the reset. With two or more accounts of one provider, the meter counts them together and each account has a row under it with its own pace, such as `−20` for 20 points under it; the dot marks the account in use. Click a limit to fold it to one line. Lists your saved resets and when they expire. Optional status bar item and a warning when a limit gets close.
 - **Session history.** Lists your omp sessions for the current workspace, or all of them, grouped by date or folder. Groups collapse, and a folder group's `+` starts a new session there. Click a session to resume it.
 - **Tern sessions (experimental).** Opt in, and omp draws its native interface in an editor tab with [Tern](https://github.com/stencil-hq/tern)'s renderer: Mermaid diagrams, math, diffs and live pages instead of terminal text. See [Tern sessions](#tern-sessions-experimental).
 - **Live status.** Each open session shows whether it is idle, working, or waiting on your answer. Notifies you, in VS Code or through the OS, when a background session finishes or asks a question.
@@ -92,7 +92,7 @@ On macOS, use `Cmd` instead of `Ctrl`.
 | `omp.usage.warnPercent` | `80` | Percent at which a meter turns to the warning color. A limit that will run out before its reset turns to it sooner. |
 | `omp.usage.providers` | `[]` | Providers to show. Empty shows all. |
 | `omp.usage.resetDisplay` | `both` | Show the reset as a `countdown`, the local `time`, or `both`. A narrow sidebar leaves the countdown out of the account rows. |
-| `omp.usage.showPace` | `true` | Mark the even-pace point on each meter and say whether usage lasts until the reset. Off, only a limit that runs out or is used up says so. |
+| `omp.usage.showPace` | `true` | Mark the even-pace point on each meter and say how far usage is under or over it. Off, only a limit that runs out or is used up says so. |
 | `omp.usage.accountNames` | `{}` | Your own names for accounts, keyed by the email `omp usage` lists, such as `{ "me@example.com": "work" }`. Without a name, an account goes by its plan, and by the part of its email before the @ when two accounts share a plan. Names can also be in `usage-names.json` in omp's agent directory (`~/.omp/agent`), in the same form; this setting wins. |
 | `omp.usage.statusBar` | `false` | Show the most-used limit in the status bar. |
 | `omp.usage.notifyOnWarn` | `true` | Notify once per reset window when a limit reaches the warn percent. Readings older than 15 minutes do not notify. |

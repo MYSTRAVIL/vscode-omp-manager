@@ -50,7 +50,7 @@ section.collapsed#sessions .body { display: none; }
 .limit.folded .row { padding: 2px 0; margin-bottom: 0; }
 .limit.folded + .limit:not(.folded) { margin-top: 4px; }
 .dim { opacity: .65; }
-/* One line: when it gets narrow the account's name gives way first, then the verdict. */
+/* One line: when it gets narrow the account's name gives way first, then the note. */
 .row { display: flex; align-items: baseline; margin-bottom: 5px; white-space: nowrap; }
 .row span, .rows span, .saved span, .reset span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 button.row { width: 100%; padding: 0; text-align: left; }
@@ -79,14 +79,15 @@ button.row:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline
 /* The local time keeps its right-hand place when the countdown is hidden. */
 .reset .at { flex: none; margin-left: auto; }
 /* The accounts of a limit. All rows share the columns, and a column without content takes no space. */
-.rows { display: grid; grid-template-columns: fit-content(35%) minmax(20px, 1fr) repeat(3, auto); font-size: 11px; }
+.rows { display: grid; grid-template-columns: fit-content(35%) minmax(20px, 1fr) repeat(4, auto); font-size: 11px; }
 .acct { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; margin-top: 6px; }
 .acct .name { min-width: 52px; margin-right: 6px; }
 .acct .name .dot { display: inline-block; margin-right: 5px; vertical-align: 1px; }
-.acct .percent, .acct .in, .acct .at, .acct .state { padding-left: 6px; text-align: right; }
+.acct .percent, .acct .pace, .acct .in, .acct .at, .acct .state { padding-left: 6px; text-align: right; }
 .acct .percent { min-width: 30px; }
-.acct .in { min-width: 42px; }
-.acct .at { min-width: 62px; }
+.acct .pace { grid-column: 4; }
+.acct .in { grid-column: 5; min-width: 42px; }
+.acct .at { grid-column: 6; min-width: 62px; }
 .acct .state { grid-column: 4 / -1; }
 .dot.on { background: var(--vscode-foreground); }
 .saved { display: grid; grid-template-columns: auto fit-content(35%) minmax(0, 1fr) auto; column-gap: 6px; row-gap: 4px; font-size: 11px; }
@@ -100,7 +101,7 @@ button.row:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline
 /* Below 280px of content the countdown goes, then the small bars and the word "expires". */
 @media (max-width: 275px) { .rows.both .in { display: none; } }
 @media (max-width: 249px) { .row .who { display: none; } }
-@media (max-width: 229px) { .acct .bar, .saved .wide { display: none; } .acct .percent { grid-column: 3; } .acct .at { grid-column: 5; } .acct .name { grid-column: 1 / 3; } }
+@media (max-width: 229px) { .acct .bar, .saved .wide { display: none; } .acct .percent { grid-column: 3; } .acct .name { grid-column: 1 / 3; } }
 
 .new { display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 4px; margin: 4px 0 8px; border-radius: 4px; text-align: left; }
 .new:hover, .item:hover { background: var(--vscode-list-hoverBackground); }
@@ -218,7 +219,7 @@ function barHtml(m) {
 function accountHtml(a) {
 	return '<div class="acct' + (a.dim ? " dim" : "") + '"' + tip(a.tip) + '>'
 		+ '<span class="name muted" title="' + esc(a.account) + (a.inUse ? ", in use" : "") + '"><span class="dot' + (a.inUse ? " on" : "") + '"></span>' + esc(a.account) + '</span>'
-		+ barHtml(a) + span("percent " + a.tone, a.percent) + span("in muted", a.countdown) + span("at muted", a.clock) + span("state muted", a.state) + '</div>';
+		+ barHtml(a) + span("percent " + a.tone, a.percent) + span("pace " + (a.runsOut ? "warn" : "muted"), a.pace) + span("in muted", a.countdown) + span("at muted", a.clock) + span("state muted", a.state) + '</div>';
 }
 function limitHtml(l) {
 	const under = span("", l.state === undefined ? l.countdown : l.state) + span("at", l.clock);

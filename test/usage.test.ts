@@ -66,12 +66,12 @@ test("limits layout: a limit two accounts have gets a row for each, one account'
 	const [hours, week] = claude.limits;
 	assert.deepEqual([hours.label, hours.account, hours.note, hours.tone, hours.percent, hours.rows], ["5 hours", "first", "used up", "full", "100%", []]);
 	assert.deepEqual([hours.countdown, plain(hours.clock)], ["Resets in 2h", "6 PM"]);
-	assert.deepEqual([week.label, week.account, week.note, week.percent, week.countdown, week.clock], ["Week", undefined, "lasts", "20%", undefined, undefined]);
+	assert.deepEqual([week.label, week.account, week.note, week.percent, week.countdown, week.clock], ["Week", undefined, "37% under pace", "20%", undefined, undefined]);
 	assert.deepEqual(
-		week.rows.map((r) => [r.account, r.inUse, r.percent, r.countdown, plain(r.clock), r.tip]),
+		week.rows.map((r) => [r.account, r.inUse, r.percent, r.pace, r.countdown, plain(r.clock), r.tip]),
 		[
-			["first", true, "38%", "2d", "Fri 4 PM", "33% under pace"],
-			["second", false, "2%", "4d", "Sun 4 PM", "41% under pace"],
+			["first", true, "38%", "−33", "2d", "Fri 4 PM", "33% under pace"],
+			["second", false, "2%", "−41", "4d", "Sun 4 PM", "41% under pace"],
 		],
 	);
 	assert.deepEqual(
@@ -98,20 +98,37 @@ test("accounts layout: the totals of what two accounts share, then each account 
 	assert.deepEqual(two.resets.map((r) => [r.account, r.clears]), [[undefined, "Week"], [undefined, "Week"]]);
 });
 
+test("an account's row says its own pace, and marks the one that runs out while the total does not", () => {
+	const week = (one: unknown, two: unknown, options = {}) => groups(facts(one, two), options)[0].limits[0];
+	const rows = (...args: Parameters<typeof week>) => week(...args).rows.map((r) => [r.pace, r.runsOut]);
+	// Half of each week has passed.
+	const half = (name: string, used: number, more = {}) => report(name, [limit("week", used, NOW + 3.5 * DAY)], more);
+	const uneven = week(half("first", 0.7), half("second", 0.1));
+	assert.equal(uneven.note, "10% under pace");
+	assert.deepEqual(rows(half("first", 0.7), half("second", 0.1)), [["+20", true], ["−40", false]]);
+	assert.deepEqual(rows(half("first", 0.5), half("second", 0.52)), [["0", false], ["+2", false]]);
+	assert.deepEqual(rows(half("first", 1), half("second", 0.5, { fetchedAt: NOW - HOUR })), [[undefined, false], [undefined, false]]);
+	assert.deepEqual(rows(half("first", 0.7), half("second", 0.1), { showPace: false }), [[undefined, true], [undefined, false]]);
+	// Over pace, but the first account resets before the total could run out: no time to give.
+	const over = [report("first", [limit("week", 0.9, NOW + HOUR)]), report("second", [limit("week", 0.5, NOW + 6 * DAY)])] as const;
+	assert.match(week(...over).note ?? "", /^\d+% over pace$/);
+	assert.equal(week(...over, { showPace: false }).note, "over pace");
+});
+
 test("limits fold under a key of their own in the limits layout, and not at all in the accounts layout", () => {
 	const keys = (layout: string) => groups(facts(first, second), { layout }).flatMap((g) => g.limits.map((l) => l.key));
 	assert.deepEqual(keys("limits"), ["anthropic:5 hours", "anthropic:Week"]);
 	assert.ok(keys("accounts").every((key) => key === undefined));
 });
 
-test("a folded limit says its verdict, or else that the reading is old or past its reset", () => {
+test("a folded limit says its pace or when it runs out, or else that the reading is old or past its reset", () => {
 	const notes = (...reports: unknown[]) => groups(facts(...reports))[0].limits.map((l) => l.foldedNote);
-	assert.deepEqual(notes(first, second), ["used up", "lasts"]);
+	assert.deepEqual(notes(first, second), ["used up", "37% under pace"]);
 	assert.deepEqual(notes(report("first", [limit("week", 0.9, NOW + DAY)], { fetchedAt: NOW - 40 * 60_000 })), ["40m old"]);
 	assert.deepEqual(notes(report("first", [limit("week", 0.9, NOW - HOUR)]), report("second", [limit("week", 0.2, NOW - HOUR)])), ["reset due"]);
 	const old = (name: string, minutes: number) => report(name, [limit("week", 0.2, NOW + DAY)], { fetchedAt: NOW - minutes * 60_000 });
 	assert.deepEqual(notes(old("first", 90), old("second", 40)), ["40m old"]);
-	// Without pace, "lasts" stays away here too.
+	// Without pace, it stays away here too.
 	assert.deepEqual(groups(facts(first), { showPace: false })[0].limits.map((l) => l.foldedNote), ["used up", undefined]);
 });
 
@@ -375,7 +392,7 @@ test("the status bar shows the most-used limit that still counts, and its toolti
 		assert.match(lines[0], /^Claude, 2 accounts Week: 49%, .+, next reset /);
 		assert.ok(lines.includes("Claude first 5 hours: –, reset due"), lines.join("\n"));
 		assert.match(lines.find((l) => l.startsWith("Claude first Week")) ?? "", /: 85%, runs out in .+, resets /);
-		assert.match(lines.find((l) => l.startsWith("Claude second Week")) ?? "", /: 12%, lasts, resets /);
+		assert.match(lines.find((l) => l.startsWith("Claude second Week")) ?? "", /: 12%, \d+% under pace, resets /);
 	} finally {
 		m.dispose();
 	}

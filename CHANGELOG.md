@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.15.0
+
+- Each account's row in the usage view shows its own pace beside the percent: `−20` is 20 points under an even pace, `+12` is 12 over. The number turns to the warning color when that account will run out before its reset.
+- A limit that gets through to its reset says how far under pace it is, such as "20% under pace", instead of "lasts". The status bar tooltip and the limit warnings do too. "runs out in 16h" and "used up" stay.
+
 ## 0.14.1
 
 - A Tern tab that you leave for another tab now tells omp that it lost the focus. Until now omp often kept such a tab as focused, so programs that mark a session as read when you look at it marked it while it was hidden. A new Tern session also knows at once whether it has the focus.

@@ -43,10 +43,24 @@ export function clock(at: number, now: number): string {
 	return formatClock(at, now, vscode.env.language);
 }
 
-/** The verdict to print. Without pace, only that a limit runs out or is used up. */
+/**
+ * The pace to print, or what matters more: when the limit runs out, or that it is used up.
+ * Without pace, only those two.
+ */
 export function verdictText(meter: Meter, pace: boolean): string | undefined {
 	const verdict = meter.verdict;
-	return pace || verdict?.kind === "runsOut" || verdict?.kind === "usedUp" ? verdict?.text : undefined;
+	const problem = verdict?.kind === "runsOut" || verdict?.kind === "usedUp";
+	if (!pace) return problem ? verdict.text : undefined;
+	// "over pace" is what the package says when it cannot tell the time a limit runs out.
+	return problem && verdict.text !== "over pace" ? verdict.text : meter.pace;
+}
+
+/** The distance from an even pace in points, such as "−20" for 20 under it. A used up limit has none to print. */
+function pacePoints(meter: Meter): string | undefined {
+	if (meter.pace === undefined || meter.elapsed === undefined || meter.verdict?.kind === "usedUp") return undefined;
+	// Rounded as the package rounds the pace.
+	const under = Math.round((meter.elapsed - meter.used) * 100);
+	return under > 0 ? `−${under}` : under < 0 ? `+${-under}` : "0";
 }
 
 /** The percent to print: a reading from before its reset says nothing about now. */
@@ -81,6 +95,9 @@ export interface DrawnMeter {
 export interface DrawnRow extends DrawnMeter {
 	account: string;
 	inUse: boolean;
+	/** Points from an even pace, such as "−20". */
+	pace?: string;
+	runsOut: boolean;
 }
 
 export interface DrawnLimit extends DrawnMeter {
@@ -89,9 +106,9 @@ export interface DrawnLimit extends DrawnMeter {
 	label: string;
 	/** Whose limit it is, when the heading does not say. */
 	account?: string;
-	/** The verdict or the pace. */
+	/** The pace, or when the limit runs out. */
 	note?: string;
-	/** What stands there when the limit is folded: the verdict, else the state whose line is hidden. */
+	/** What stands there when the limit is folded: the note, else the state whose line is hidden. */
 	foldedNote?: string;
 	/** A saved reset would help here. */
 	canReset: boolean;
@@ -176,7 +193,16 @@ export function usageGroups(views: readonly ProviderView[], now: number, options
 					foldedNote: verdictText(total, options.showPace) ?? stateText(total, total.age),
 					tip: pace(total),
 					canReset: canReset(total),
-					rows: only ? [] : accounts.map((a) => ({ ...draw(a, a.age, ""), tip: pace(a), account: a.account, inUse: a.inUse })),
+					rows: only
+						? []
+						: accounts.map((a) => ({
+								...draw(a, a.age, ""),
+								tip: pace(a),
+								account: a.account,
+								inUse: a.inUse,
+								pace: options.showPace ? pacePoints(a) : undefined,
+								runsOut: a.verdict?.kind === "runsOut",
+							})),
 				};
 			}),
 			resets: p.savedResets.map((r) => reset(r, r.account)),
