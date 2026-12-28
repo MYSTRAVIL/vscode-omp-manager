@@ -5,8 +5,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { mergeEnv } from "../src/config";
-import { findFocusMode, findKeyboardQuery, parseTitles, pasteLineBreaks, splitLocation, ternChatWidth } from "../src/tern";
-import { checkAsset, olderVersion } from "../src/ternAssets";
+import { drawsWithoutGpu, findGpuProcess, parsePs } from "../src/gpuProcess";
+import * as vscode from "vscode";
+import { findKeyboardQuery, parseTitles, pasteLineBreaks, splitLocation, ternChatWidth, TernHost } from "../src/tern";
+import { checkAsset, olderVersion, TERN_VERSION } from "../src/ternAssets";
+import { TerminalModes } from "../src/ternModes";
 
 test("window titles come from OSC 0 and 2 with either terminator, the last one wins", () => {
 	const { titles, rest } = parseTitles("a\x1b]0;omp\x07b\x1b]2;π > Fix the build\x1b\\c\x1b]8;;https://x\x07");
@@ -32,15 +35,54 @@ test("omp's kitty keyboard query is found once, also when a chunk ends inside it
 });
 
 test("focus reporting follows omp's last request, also in a list of modes or cut off by a chunk", () => {
-	assert.equal(findFocusMode("\x1b[c\x1b[?1004h\x1b[?9001h").on, true);
-	assert.equal(findFocusMode("\x1b[?1004h text \x1b[?1002;1004l").on, false, "the last one counts");
-	assert.deepEqual(findFocusMode("\x1b[?2004h\x1b[?10040h"), { on: undefined, rest: "" }, "other modes leave it as it is");
+	const focus = (...chunks: string[]) => {
+		const modes = new TerminalModes();
+		return chunks.map((c) => modes.track(c).get(1004)).at(-1);
+	};
+	assert.equal(focus("\x1b[c\x1b[?1004h\x1b[?9001h"), true);
+	assert.equal(focus("\x1b[?1004h text \x1b[?1002;1004l"), false, "the last one counts");
+	assert.equal(focus("\x1b[?1004h", "\x1b[?2004h\x1b[?10040h"), undefined, "other modes leave it as it is");
 	for (const cut of [1, 2, 3, 5, 7]) {
-		const first = findFocusMode(`text${"\x1b[?1004h".slice(0, cut)}`);
-		assert.equal(first.on, undefined);
-		const second = findFocusMode(`${first.rest}${"\x1b[?1004h".slice(cut)}more`);
-		assert.deepEqual(second, { on: true, rest: "" }, `cut after ${cut}`);
+		const on = "\x1b[?1004h";
+		assert.equal(focus(`text${on.slice(0, cut)}`), undefined);
+		assert.equal(focus(`text${on.slice(0, cut)}`, `${on.slice(cut)}more`), true, `cut after ${cut}`);
 	}
+});
+
+test("a page loaded later gets the modes omp has on now, so Shift+Enter stays a chord of its own", () => {
+	const replayAfter = (...chunks: string[]) => {
+		const modes = new TerminalModes();
+		for (const c of chunks) modes.track(c);
+		return modes.replay();
+	};
+	assert.equal(replayAfter("plain text"), "");
+	assert.equal(replayAfter("\x1b[?2004h\x1b[?u\x1b[>1u\x1b[?1004h"), "\x1b[>1u\x1b[?2004h\x1b[?1004h", "the query is no mode");
+	assert.equal(replayAfter("\x1b[>1u\x1b[?2004h\x1b[>", "5u\x1b[<u\x1b[?2004l"), "\x1b[>1u\x1b[?2004l", "a chunk ends inside a push; the pop takes only that");
+	assert.equal(replayAfter("\x1b[>1u\x1b[<9u\x1b[=5;1u\x1b[=2;2u\x1b[=1;3u"), "\x1b[=6;1u", "set, add and remove on the lowest entry, which no pop takes");
+	assert.equal(replayAfter("\x1b[>1u\x1b[?1049h\x1b[>5u"), "\x1b[>1u\x1b[?1049h\x1b[>5u", "each screen has its own flags");
+	assert.equal(replayAfter("\x1b[>1u\x1b[?1049h\x1b[>5u\x1b[<u\x1b[?1049l"), "\x1b[>1u");
+	assert.equal(replayAfter("\x1b[?2026h\x1b[?25l"), "\x1b[?25l", "synchronized output would hold the new page back");
+});
+
+test("only the graphics process of this VS Code is found, also below a zygote, and never an omp that names it", () => {
+	const list = parsePs(
+		[
+			"  100     1 /usr/share/code/code",
+			"  110   100 /usr/share/code/code --type=zygote",
+			"  120   110 /usr/share/code/code --type=gpu-process --crashpad-handler-pid=9",
+			"  130   100 omp --resume x why does --type=gpu-process die",
+			"  200     1 /Applications/Visual Studio Code.app/Contents/MacOS/Electron",
+			"  210   200 /Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (GPU).app/Contents/MacOS/Code Helper (GPU) --type=gpu-process",
+		].join("\n"),
+	);
+	assert.equal(findGpuProcess(list, 100)?.pid, 120);
+	assert.equal(findGpuProcess(list, 200)?.pid, 210);
+	assert.equal(findGpuProcess(list, 130), undefined);
+	assert.equal(findGpuProcess(list.filter((p) => p.pid !== 120), 100), undefined);
+
+	const [quoted, gaveUp] = parsePs('7 5 "C:\\VS Code\\Code.exe" --type=gpu-process --gpu-preferences=UA=\r\n8 5 "C:\\VS Code\\Code.exe" --type=gpu-process --use-gl=disabled --x\r\n');
+	assert.equal(findGpuProcess([quoted], 5)?.pid, 7);
+	assert.deepEqual([quoted, gaveUp].map(drawsWithoutGpu), [false, true]);
 });
 
 test("a multi-line paste reaches omp with carriage returns, and only pastes change", () => {
@@ -56,6 +98,115 @@ test("every omp.tern.chatWidth choice reaches Tern as is, and anything else is T
 	assert.equal(ternChatWidth(setting?.default), "reading");
 	assert.equal(ternChatWidth("wide"), "reading", "a hand-edited value Tern does not know");
 	assert.equal(ternChatWidth(undefined), "reading");
+});
+
+const HELLO = '{"r":"hello","v":1,"term":"tern","kinds":["text"],"cols":200,"dark":true}';
+const QUERY = '\x1b_tsp;q;{"q":"hello","v":[1]}\x1b\\';
+
+/** A TernHost on a fake webview and pseudoterminal. */
+function fakeTern(stored?: unknown) {
+	const none = { dispose() {} };
+	const posted: { type: string; data?: Uint8Array }[] = [];
+	const writes: string[] = [];
+	const sizes: number[][] = [];
+	const state = new Map<string, unknown>([["tern.hello", stored]]);
+	let receive: (m: unknown) => void = () => {};
+	let print: (data: string) => void = () => {};
+	let gone = () => {};
+	const uri = (fsPath: string) => ({ fsPath, toString: () => fsPath });
+	const panel = {
+		webview: {
+			html: "",
+			cspSource: "",
+			asWebviewUri: (u: unknown) => u,
+			onDidReceiveMessage: (l: typeof receive) => ((receive = l), none),
+			postMessage: async (m: { type: string }) => posted.push(m),
+		},
+		onDidDispose: (l: () => void) => ((gone = l), none),
+		onDidChangeViewState: () => none,
+		dispose: () => gone(),
+	};
+	Object.assign(vscode, { Uri: { joinPath: () => uri("x"), file: uri }, ViewColumn: { Active: -1 }, ColorThemeKind: { Light: 1, HighContrastLight: 4 } });
+	Object.assign(vscode.window, { createWebviewPanel: () => panel, activeColorTheme: { kind: 2 }, onDidChangeActiveColorTheme: () => none });
+	const pty = {
+		spawn: (_file: string, _args: string[], o: { cols: number; rows: number }) => {
+			sizes.push([o.cols, o.rows]);
+			return {
+				pid: 7,
+				onData: (l: typeof print) => ((print = l), none),
+				onExit: () => none,
+				write: (d: string) => writes.push(d),
+				resize: (cols: number, rows: number) => sizes.push([cols, rows]),
+				kill() {},
+			};
+		},
+	};
+	const ctx = { extensionUri: uri("x"), globalStorageUri: uri("x"), globalState: { get: (k: string) => state.get(k), update: async (k: string, v: unknown) => void state.set(k, v) } };
+	const host = new TernHost(ctx as unknown as vscode.ExtensionContext, pty, { file: "omp", args: [], env: {}, label: "test" }, vscode.window.createOutputChannel("t", { log: true }));
+	// The page's messages, without `ready`'s download of Tern.
+	const page = (m: { type: string; [key: string]: unknown }) => {
+		(host as unknown as { ready: boolean }).ready = true;
+		receive(m);
+	};
+	const shown = () => posted.filter((m) => m.type === "output").map((m) => new TextDecoder().decode(m.data)).join("");
+	return { host, page, print: (d: string) => print(d), shown, writes, sizes, state };
+}
+
+test("omp starts without a page that does not draw, stays native, and the page gets everything once it draws", (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const tern = fakeTern({ version: TERN_VERSION, reply: HELLO });
+	t.after(() => tern.host.dispose());
+	t.mock.timers.tick(9_999);
+	assert.deepEqual(tern.sizes, [], "a page that takes its usual time sets the size");
+	t.mock.timers.tick(1);
+	assert.deepEqual(tern.sizes, [[120, 40]]);
+	tern.print(QUERY.slice(0, 12));
+	tern.print(QUERY.slice(12));
+	tern.print("first frame");
+	assert.deepEqual(tern.writes, [`\x1b_tsp;r;${HELLO.replace("200", "120")}\x1b\\`], "answered once, at omp's width");
+
+	tern.page({ type: "mounting" });
+	assert.equal(tern.shown(), `${QUERY}first frame`);
+	tern.page({ type: "resize", cols: 90, rows: 30 });
+	tern.page({ type: "mounted" });
+	assert.deepEqual(tern.sizes.at(-1), [90, 30]);
+	assert.equal(tern.writes.length, 1, "the page has the whole interface, so omp need not send it again");
+});
+
+test("output past the limit is dropped for a page that never drew, and omp then sends its interface again", (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const tern = fakeTern({ version: TERN_VERSION, reply: HELLO });
+	t.after(() => tern.host.dispose());
+	t.mock.timers.tick(10_000);
+	tern.print("\x1b[>1u");
+	tern.print("x".repeat(5 << 20));
+	tern.print("later");
+	tern.page({ type: "mounting" });
+	assert.equal(tern.shown(), "\x1b[>1u", "only omp's modes");
+	tern.page({ type: "mounted" });
+	assert.match(tern.writes.at(-1) ?? "", /"ev":"error"/);
+});
+
+test("a page that draws in time starts omp at its size, and its hello is kept for this Tern version", (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const tern = fakeTern({ version: "0.0.1", reply: "{}" });
+	t.after(() => tern.host.dispose());
+	tern.page({ type: "mounting" });
+	tern.page({ type: "resize", cols: 90, rows: 30 });
+	tern.print(QUERY);
+	assert.deepEqual(tern.writes, [], "the page answers");
+	tern.page({ type: "input", data: new TextEncoder().encode(`\x1b_tsp;r;${HELLO}\x1b\\`) });
+	assert.deepEqual(tern.state.get("tern.hello"), { version: TERN_VERSION, reply: HELLO });
+	t.mock.timers.tick(20_000);
+	assert.deepEqual(tern.sizes, [[90, 30]], "one omp");
+});
+
+test("a tab closed before it draws starts no omp", (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const tern = fakeTern();
+	tern.host.dispose();
+	t.mock.timers.tick(20_000);
+	assert.deepEqual(tern.sizes, []);
 });
 
 test("tool locations keep Windows drive letters and lose their line and column", () => {

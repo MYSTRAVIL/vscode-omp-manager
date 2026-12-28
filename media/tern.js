@@ -11,14 +11,20 @@ const post = (/** @type {any} */ message) => vscode.postMessage(message);
 const canvas = /** @type {HTMLCanvasElement} */ (document.getElementById("tern"));
 const status = /** @type {HTMLElement} */ (document.getElementById("status"));
 const statusText = /** @type {HTMLElement} */ (status.querySelector(".message"));
-const reopen = /** @type {HTMLButtonElement} */ (status.querySelector("button"));
+const reopen = /** @type {HTMLButtonElement} */ (status.querySelector(".reopen"));
 reopen.addEventListener("click", () => post({ type: "reopen" }));
+const restart = /** @type {HTMLButtonElement} */ (status.querySelector(".restart"));
+restart.addEventListener("click", () => {
+	showStatus("Restarting VS Code's graphics. This tab draws again once they are back, which can take two minutes.", { error: true, offer: true });
+	post({ type: "restartGraphics" });
+});
 
-/** `banner`: a bar at the bottom that leaves the last output readable. @param {string} text @param {{ error?: boolean, offer?: boolean, banner?: boolean }} [how] */
+/** `banner`: a bar at the bottom that leaves the last output readable. `gpu`: offer to restart VS Code's graphics. @param {string} text @param {{ error?: boolean, offer?: boolean, gpu?: boolean, banner?: boolean }} [how] */
 function showStatus(text, how = {}) {
 	statusText.textContent = text;
-	status.className = ["shown", how.error ? "error" : "", how.offer ? "offer" : "", how.banner ? "banner" : ""].join(" ");
-	if (how.offer) reopen.focus();
+	status.className = ["shown", how.error ? "error" : "", how.offer ? "offer" : "", how.gpu ? "gpu" : "", how.banner ? "banner" : ""].join(" ");
+	if (how.gpu) restart.focus();
+	else if (how.offer) reopen.focus();
 }
 
 /** Tern cannot draw this session: say why and offer a VS Code terminal. @param {string} text */
@@ -173,6 +179,60 @@ function send(bytes) {
 
 // ---- Renderer ----
 
+/** omp's output while Tern mounts; undefined before that, when output is dropped. @type {Uint8Array[] | undefined} */
+let early;
+
+const ADAPTER_RETRY_MS = 3000;
+const NO_ADAPTER =
+	"WebGPU found no graphics adapter, so Tern cannot draw this session.\n\n" +
+	"After a graphics driver reset, VS Code's graphics can stay broken until they restart. Every VS Code window then redraws once; sessions keep running. " +
+	"Remote desktops and disabled GPU acceleration can cause this too.";
+
+/** Waits for a graphics adapter. Without one it says so and keeps looking: one can come back. @param {any} gpu */
+async function waitForAdapter(gpu) {
+	if (await gpu.requestAdapter()) return;
+	post({ type: "noAdapter" });
+	showStatus(NO_ADAPTER, { error: true, offer: true, gpu: true });
+	do await new Promise((resolve) => setTimeout(resolve, ADAPTER_RETRY_MS));
+	while (!(await gpu.requestAdapter()));
+	showStatus("Starting Tern…");
+}
+
+/**
+ * Tells the host when the graphics device Tern draws with is gone, after a driver reset or the end of VS
+ * Code's graphics process. Tern goes blank then and reports nothing. The host loads this page again.
+ */
+function watchDevices() {
+	const proto = /** @type {any} */ (window).GPUAdapter.prototype;
+	const requestDevice = proto.requestDevice;
+	proto.requestDevice = async function (/** @type {any[]} */ ...args) {
+		const device = await requestDevice.apply(this, args);
+		void device.lost.then((/** @type {{ reason: string, message: string }} */ info) => {
+			if (info.reason === "destroyed") return; // Tern let go of it itself.
+			showStatus("The graphics device was lost. Starting Tern again…", { error: true });
+			post({ type: "lost", message: info.message });
+		});
+		return device;
+	};
+}
+
+const SLOW_MS = 8000;
+
+/** Logs how far a page got that has not drawn after 8 s. Returns what tells it the next step, and the end with none. */
+function watchStart() {
+	let step = "looking for a graphics adapter";
+	let frame = false;
+	requestAnimationFrame(() => (frame = true));
+	const timer = setTimeout(
+		() => post({ type: "log", text: `Tern has not drawn after ${SLOW_MS / 1000} s: ${step}; page ${document.visibilityState}, ${frame ? "gets" : "gets no"} animation frames` }),
+		SLOW_MS,
+	);
+	return (/** @type {string} */ next = "") => {
+		step = next;
+		if (!next) clearTimeout(timer);
+	};
+}
+
 /** @param {{ glue: string, wasm: string, theme: string, chords: KeySpec[][], chatWidth: string }} m */
 async function start(m) {
 	chords = m.chords;
@@ -180,33 +240,43 @@ async function start(m) {
 	if (surface || starting) return;
 	starting = true;
 	showStatus("Starting Tern…");
+	const reached = watchStart();
 	try {
 		const nav = /** @type {any} */ (navigator);
 		if (!nav.gpu) {
+			reached();
 			fail("This VS Code gives webviews no WebGPU, which Tern's renderer needs.");
 			return;
 		}
-		const adapter = await nav.gpu.requestAdapter();
-		if (!adapter) {
-			fail("WebGPU found no graphics adapter here, so Tern's renderer cannot draw. Remote desktops and disabled GPU acceleration can cause this.");
-			return;
-		}
+		await waitForAdapter(nav.gpu);
+		watchDevices();
+		early = [];
+		post({ type: "mounting" });
+		reached("loading the renderer");
 		const { default: init, mountSurface } = await import(m.glue);
 		await init({ module_or_path: m.wasm });
+		reached("mounting");
 		canvas.addEventListener("stencil-crash", (e) => fail(`Tern stopped after an error: ${/** @type {CustomEvent} */ (e).detail}`));
 		const width = chatWidth;
 		surface = await mountSurface(canvas, {
 			theme: m.theme,
 			chatWidth: width,
 			onWrite: send,
-			onResize: (/** @type {number} */ cols, /** @type {number} */ rows) => post({ type: "resize", cols, rows }),
+			onResize: (/** @type {number} */ cols, /** @type {number} */ rows) => {
+				reached();
+				post({ type: "resize", cols, rows });
+			},
 			onOpenUrl: (/** @type {string} */ url) => post({ type: "openUrl", url }),
 		});
 		// The setting changed while Tern mounted.
 		if (chatWidth !== width) surface.setChatWidth(chatWidth);
+		for (const data of early) surface.feedRaw(data);
+		early = undefined;
 		status.className = "";
 		focus();
+		post({ type: "mounted" });
 	} catch (err) {
+		reached();
 		fail(`Tern's renderer could not start: ${err instanceof Error ? err.message : String(err)}`);
 	} finally {
 		starting = false;
@@ -220,7 +290,8 @@ window.addEventListener("message", (e) => {
 			void start(m);
 			break;
 		case "output":
-			surface?.feedRaw(m.data);
+			if (surface) surface.feedRaw(m.data);
+			else early?.push(m.data);
 			break;
 		case "theme":
 			surface?.setTheme(m.theme);
@@ -234,6 +305,9 @@ window.addEventListener("message", (e) => {
 			break;
 		case "focus":
 			focus();
+			break;
+		case "graphicsNotRestarted":
+			showStatus(`A restart of the graphics cannot help: ${m.reason}.\n\nQuit VS Code and start it again, or go on in a terminal.`, { error: true, offer: true });
 			break;
 		case "exited":
 			showStatus(m.message, { banner: true });

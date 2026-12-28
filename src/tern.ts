@@ -4,8 +4,10 @@ import * as path from "node:path";
 import * as vscode from "vscode";
 import type { SessionHost } from "./hosts";
 import type { Pty, PtyOptions } from "./pty";
+import { restartGpuProcess } from "./gpuProcess";
 import { checkAsset, ensureTernAssets, TERN_ASSETS, TERN_VERSION } from "./ternAssets";
 import { parseChords } from "./ternKeys";
+import { TerminalModes } from "./ternModes";
 
 // A Tern session: omp runs on a pseudoterminal this extension owns, and a webview panel draws it
 // with Tern's renderer (WebAssembly and WebGPU). omp sees `TERM_PROGRAM=tern` and answers with its
@@ -16,6 +18,15 @@ export const TERN_VIEW_TYPE = "omp.tern";
 const OUTPUT_BATCH_MS = 4;
 // How long close() waits for omp to exit after its pseudoterminal closed.
 const EXIT_WAIT_MS = 5000;
+// omp starts at the size Tern reports, normally within 1 to 8 s. A page that does not draw for longer must not
+// hold it back: a phone that asked for the session gives up after a minute (seen 2026-12-28, 69 s, nobody at
+// the PC). omp then starts at this size, and the page gets what it missed once it draws.
+const PAGE_WAIT_MS = 10_000;
+const UNSEEN_COLS = 120;
+const UNSEEN_ROWS = 40;
+// Output kept for a page that has not drawn yet. omp's native interface stops by itself after a few frames
+// nobody acknowledged; its plain text interface does not.
+const UNSEEN_OUTPUT_MAX = 4 * 1024 * 1024;
 
 /** Environment that makes omp draw for Tern, added over the session's own. */
 export const TERN_ENV: Readonly<Record<string, string>> = { TERM_PROGRAM: "tern", TERM_PROGRAM_VERSION: TERN_VERSION, COLORTERM: "truecolor" };
@@ -75,19 +86,14 @@ const KEYBOARD_REPLY = "\x1b[?0u";
 // Tern reports focus to omp (DECSET 1004) only while it draws a frame, and a tab that another tab hides
 // draws none. That tab's omp would go on as focused, and what it finishes there would count as seen. So
 // the page tells the host its focus, and the host reports it as well; a repeated report changes nothing.
+const FOCUS_MODE = 1004;
 const FOCUS_IN = "\x1b[I";
 const FOCUS_OUT = "\x1b[O";
 
-/**
- * What `text` does to focus reporting: `on` when it turns it on or off (the last one counts), undefined
- * when it does neither, and the tail to prepend to the next chunk when a sequence is cut off at the end.
- */
-export function findFocusMode(text: string): { on: boolean | undefined; rest: string } {
-	let on: boolean | undefined;
-	for (const m of text.matchAll(/\x1b\[\?([\d;]+)([hl])/g)) if (m[1].split(";").includes("1004")) on = m[2] === "h";
-	const tail = text.slice(Math.max(0, text.lastIndexOf("\x1b")));
-	return { on, rest: /^\x1b(?:\[(?:\?[\d;]{0,32})?)?$/.test(tail) ? tail : "" };
-}
+// What Tern tells omp when a message did not arrive whole: omp then describes its whole interface again. A
+// newly loaded Tern has none of it, and an idle omp would send nothing, so the tab would stay empty until a
+// key. A new window size does not help: omp's native interface takes its size from Tern's own events.
+const LOST_MESSAGE = '\x1b_tsp;e;{"ev":"error","msg":"the page was loaded again"}\x1b\\';
 
 // ConPTY starts by asking the terminal what it is (`CSI c`) and holds omp's first output back for 3 s
 // when nothing answers; an embedded Tern drops this answer too. The reply is the one VS Code's own
@@ -99,6 +105,29 @@ const CONPTY_REPLY = "\x1b[?1;2c";
 /** Whether `text` asks for the kitty keyboard flags, and the tail to prepend to the next chunk. */
 export function findKeyboardQuery(text: string): { found: boolean; rest: string } {
 	return { found: text.includes(KEYBOARD_QUERY), rest: text.slice(1 - KEYBOARD_QUERY.length) };
+}
+
+// omp asks a Tern terminal what it can draw (TSP `hello`) and changes to plain text for the whole session when
+// no answer comes within a second. When omp runs before the page does, the host gives the answer this Tern
+// version gave last time.
+const HELLO_QUERY = '"q":"hello"';
+const HELLO_KEY = "tern.hello";
+
+/** The body of the TSP `hello` reply in `data`, what a page sends omp. */
+export function findHelloReply(data: string): string | undefined {
+	for (const [, body] of data.matchAll(/\x1b_tsp;r;(\{[^\x1b]*\})\x1b\\/g)) {
+		try {
+			if (JSON.parse(body).r === "hello") return body;
+		} catch {
+			// Not a whole message.
+		}
+	}
+	return undefined;
+}
+
+/** The TSP message that answers `hello` with a remembered reply, at this width and theme. */
+export function helloReply(body: string, cols: number, dark: boolean): string {
+	return `\x1b_tsp;r;${JSON.stringify({ ...JSON.parse(body), cols, dark })}\x1b\\`;
 }
 
 /**
@@ -183,20 +212,38 @@ export class TernHost implements SessionHost, vscode.Disposable {
 	readonly processId: Promise<number | undefined>;
 	private resolvePid!: (pid: number | undefined) => void;
 	private readonly panel: vscode.WebviewPanel;
+	private readonly media: vscode.Uri;
 	private proc: Pty | undefined;
 	/** Settles when omp has exited. */
 	private exited: Promise<void> | undefined;
 	private procExited = false;
+	/** What the tab says about an omp that exited with an error. */
+	private exitMessage: string | undefined;
 	/** The panel is gone; VS Code throws on most of its members now. */
 	private disposed = false;
 	/** Tern could not draw the session; the panel says so and offers a terminal. */
 	private failed = false;
 	private ready = false;
+	/** The page lost its graphics device and is loaded again once the tab shows. */
+	private lost = false;
+	/** How often the page was loaded: VS Code loads it again only when its HTML changes. */
+	private loads = 0;
+	/** The page mounts Tern for an omp that runs already and has none of its interface. */
+	private remounting = false;
+	/** A page has mounted Tern once. Until then `outbox` keeps all of omp's output for it. */
+	private shown = false;
+	/** omp wrote more than `outbox` keeps before a page mounted. */
+	private missed = false;
+	/** This session's `hello` reply is stored. */
+	private helloStored = false;
+	/** omp asked `hello` before a page could answer. */
+	private helloAsked = false;
+	private pageTimer: NodeJS.Timeout | undefined;
 	private outbox = "";
 	private outTimer: NodeJS.Timeout | undefined;
 	private titleRest = "";
 	private queryRest = "";
-	private focusRest = "";
+	private readonly modes = new TerminalModes();
 	/** omp wants focus reports. */
 	private focusReports = false;
 	/** The page has the keyboard focus; undefined until it says so. */
@@ -239,11 +286,14 @@ export class TernHost implements SessionHost, vscode.Disposable {
 			{ enableScripts: true, retainContextWhenHidden: true, enableFindWidget: false, localResourceRoots: [media, assetDir] },
 		);
 		this.panel.iconPath = vscode.Uri.joinPath(media, "omp-new-session.svg");
-		this.panel.webview.html = this.html(media);
+		this.media = media;
+		this.load();
+		this.pageTimer = setTimeout(() => this.startUnseen(), PAGE_WAIT_MS);
 		this.disposables.push(
 			this.panel.webview.onDidReceiveMessage((m) => this.onMessage(m)),
 			this.panel.onDidDispose(() => this.onPanelDisposed()),
 			this.panel.onDidChangeViewState(() => {
+				if (this.lost && this.panel.visible) this.reload();
 				if (this.panel.active) this.post({ type: "focus" });
 			}),
 			vscode.window.onDidChangeActiveColorTheme(() => this.post({ type: "theme", theme: themeKind() })),
@@ -254,13 +304,26 @@ export class TernHost implements SessionHost, vscode.Disposable {
 		);
 	}
 
-	private html(media: vscode.Uri): string {
+	private load(): void {
+		this.ready = false;
+		this.lost = false;
+		this.loads++;
+		this.panel.webview.html = this.html();
+	}
+
+	/** A fresh page for the running omp, after the old one lost its graphics device. */
+	private reload(): void {
+		this.log.info(`[${this.launch.label}] loading Tern again`);
+		this.load();
+	}
+
+	private html(): string {
 		const webview = this.panel.webview;
-		const script = webview.asWebviewUri(vscode.Uri.joinPath(media, "tern.js"));
+		const script = webview.asWebviewUri(vscode.Uri.joinPath(this.media, "tern.js"));
 		const csp = webview.cspSource;
 		// Tern fetches pinned Noto faces from GitHub for scripts its built-in fonts lack (CJK and others).
 		return `<!doctype html>
-<html lang="en">
+<html lang="en" data-load="${this.loads}">
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src ${csp} 'wasm-unsafe-eval'; connect-src ${csp} https://raw.githubusercontent.com; style-src ${csp} 'unsafe-inline'; img-src ${csp} data: blob:; font-src ${csp} data:;">
@@ -274,18 +337,21 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 #status.shown { display: grid; }
 #status.error { color: var(--vscode-foreground); background: var(--vscode-editor-background); }
 #status .message { max-width: 60ch; }
+#status .actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
 #status button { display: none; font: inherit; padding: 4px 12px; border: 1px solid var(--vscode-button-border, transparent); border-radius: 2px;
 	color: var(--vscode-button-foreground); background: var(--vscode-button-background); cursor: pointer; }
 #status button:hover { background: var(--vscode-button-hoverBackground); }
+#status.gpu .reopen { color: var(--vscode-button-secondaryForeground); background: var(--vscode-button-secondaryBackground); }
+#status.gpu .reopen:hover { background: var(--vscode-button-secondaryHoverBackground); }
 #status button:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px; }
-#status.offer button { display: inline-block; }
+#status.offer .reopen, #status.gpu .restart { display: inline-block; }
 #status.banner { inset: auto 0 0 0; display: block; padding: 6px 12px; text-align: start; color: var(--vscode-foreground);
 	background: var(--vscode-editorWidget-background); border-top: 1px solid var(--vscode-editorWidget-border, transparent); }
 </style>
 </head>
 <body>
 <div id="stage"><canvas id="tern" tabindex="0"></canvas></div>
-<div id="status" role="status"><div class="message"></div><button type="button">Reopen in VS Code Terminal</button></div>
+<div id="status" role="status"><div class="message"></div><div class="actions"><button type="button" class="restart">Restart VS Code's Graphics</button><button type="button" class="reopen">Reopen in VS Code Terminal</button></div></div>
 <script type="module" src="${script}"></script>
 </body>
 </html>`;
@@ -311,11 +377,46 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 				this.ready = true;
 				void this.start();
 				break;
+			case "mounting":
+				// The page takes output from here on. The first one gets all that omp wrote before it. A later one
+				// ("Developer: Reload Webviews" gives a new page too) starts from omp's modes; what no page got is no
+				// use to it, since omp sends its whole interface again to a Tern that does not know it.
+				this.remounting = this.proc !== undefined && (this.shown || this.missed);
+				this.shown = true;
+				if (!this.remounting) this.flush();
+				else {
+					this.outbox = "";
+					this.post({ type: "output", data: this.encoder.encode(this.modes.replay()) });
+				}
+				break;
+			case "mounted":
+				if (this.remounting && !this.procExited) this.proc?.write(LOST_MESSAGE);
+				this.remounting = false;
+				if (this.exitMessage) this.post({ type: "exited", message: this.exitMessage });
+				break;
+			case "lost":
+				this.log.warn(`[${this.launch.label}] Tern lost its graphics device: ${String(m.message)}`);
+				// A hidden tab waits: a driver reset takes the device of every tab, and each load takes a while.
+				this.lost = true;
+				if (this.panel.visible) this.reload();
+				break;
+			case "noAdapter":
+				this.log.warn(`[${this.launch.label}] WebGPU finds no graphics adapter; the page keeps looking`);
+				// A running omp goes on behind the message. Without one the session counts as failed until Tern draws.
+				if (!this.proc) this.fail();
+				break;
+			case "restartGraphics":
+				void this.restartGraphics();
+				break;
 			case "resize":
 				this.resize(Number(m.cols), Number(m.rows));
 				break;
 			case "input":
-				if (m.data instanceof Uint8Array && this.proc && !this.procExited) this.proc.write(pasteLineBreaks(this.decoder.decode(m.data, { stream: true })));
+				if (m.data instanceof Uint8Array && this.proc && !this.procExited) {
+					const text = this.decoder.decode(m.data, { stream: true });
+					this.rememberHello(text);
+					this.proc.write(pasteLineBreaks(text));
+				}
 				break;
 			case "focused":
 				this.focused = m.focused === true;
@@ -337,6 +438,16 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 			case "log":
 				this.log.info(`[${this.launch.label}] ${String(m.text)}`);
 				break;
+		}
+	}
+
+	private async restartGraphics(): Promise<void> {
+		try {
+			const pid = await restartGpuProcess();
+			this.log.info(`[${this.launch.label}] ended VS Code's graphics process ${pid} on request; VS Code starts a new one`);
+		} catch (err) {
+			this.log.error(`[${this.launch.label}] could not restart VS Code's graphics process: ${err}`);
+			this.post({ type: "graphicsNotRestarted", reason: err instanceof Error ? err.message : String(err) });
 		}
 	}
 
@@ -365,10 +476,19 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 	/** Starts omp at the grid size Tern reports first, and resizes it after. */
 	private resize(cols: number, rows: number): void {
 		if (!(cols > 0 && rows > 0)) return;
-		if (this.proc) {
-			if (!this.procExited) this.proc.resize(cols, rows);
-			return;
-		}
+		if (!this.proc) this.startOmp(cols, rows);
+		else if (!this.procExited) this.proc.resize(cols, rows);
+	}
+
+	/** Tern has not drawn in time: omp starts without it. */
+	private startUnseen(): void {
+		const page = this.failed ? "it cannot draw" : this.ready ? "its page loaded" : "its page has not loaded";
+		this.log.warn(`[${this.launch.label}] Tern reported no size within ${PAGE_WAIT_MS / 1000} s (${page}); starting omp without it`);
+		this.startOmp(UNSEEN_COLS, UNSEEN_ROWS);
+	}
+
+	private startOmp(cols: number, rows: number): void {
+		clearTimeout(this.pageTimer);
 		if (this.disposed) return;
 		const { file, args, cwd, env, label } = this.launch;
 		let proc: Pty;
@@ -383,6 +503,8 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 			return;
 		}
 		this.proc = proc;
+		// Tern draws after all: an adapter turned up.
+		this.failed = false;
 		// On Windows the pid reads 0 until the pseudoconsole connected.
 		const notePid = () => {
 			if (proc.pid) this.resolvePid(proc.pid);
@@ -412,6 +534,23 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 		if (this.focusReports && this.focused !== undefined && !this.procExited) this.proc?.write(this.focused ? FOCUS_IN : FOCUS_OUT);
 	}
 
+	private rememberHello(text: string): void {
+		if (this.helloStored) return;
+		const reply = findHelloReply(text);
+		if (!reply) return;
+		this.helloStored = true;
+		void this.ctx.globalState.update(HELLO_KEY, { version: TERN_VERSION, reply });
+	}
+
+	/** Answers omp's `hello` for a page that has not drawn yet. */
+	private answerHello(): void {
+		if (this.helloAsked || !this.outbox.includes(HELLO_QUERY)) return;
+		this.helloAsked = true;
+		const known = this.ctx.globalState.get<{ version: string; reply: string }>(HELLO_KEY);
+		if (known?.version === TERN_VERSION) this.proc?.write(helloReply(known.reply, UNSEEN_COLS, themeKind() === "dark"));
+		else this.log.warn(`[${this.launch.label}] no answer of Tern ${TERN_VERSION} is known yet, so this omp shows its plain text interface`);
+	}
+
 	private output(data: string): void {
 		const { titles, rest } = parseTitles(this.titleRest + data);
 		this.titleRest = rest;
@@ -421,21 +560,29 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 		const query = findKeyboardQuery(this.queryRest + data);
 		this.queryRest = query.rest;
 		if (query.found && !this.procExited) this.proc?.write(KEYBOARD_REPLY);
-		const focus = findFocusMode(this.focusRest + data);
-		this.focusRest = focus.rest;
-		if (focus.on !== undefined) {
-			this.focusReports = focus.on;
+		const focusReports = this.modes.track(data).get(FOCUS_MODE);
+		if (focusReports !== undefined) {
+			this.focusReports = focusReports;
 			// The state at once, as VS Code's terminal does; Tern reports only the next change.
 			this.reportFocus();
 		}
+		if (this.missed && !this.shown) return;
 		this.outbox += data;
-		this.outTimer ??= setTimeout(() => this.flush(), OUTPUT_BATCH_MS);
+		if (this.shown) {
+			this.outTimer ??= setTimeout(() => this.flush(), OUTPUT_BATCH_MS);
+			return;
+		}
+		this.answerHello();
+		if (this.outbox.length > UNSEEN_OUTPUT_MAX) {
+			this.missed = true;
+			this.outbox = "";
+		}
 	}
 
 	private flush(): void {
 		clearTimeout(this.outTimer);
 		this.outTimer = undefined;
-		if (!this.outbox) return;
+		if (!this.outbox || !this.shown) return;
 		const data = this.encoder.encode(this.outbox);
 		this.outbox = "";
 		this.post({ type: "output", data });
@@ -449,10 +596,12 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 			this.panel.dispose();
 			return;
 		}
-		if (!this.failed) this.post({ type: "exited", message: `omp exited with code ${exitCode}.` });
+		this.exitMessage = `omp exited with code ${exitCode}.`;
+		if (!this.failed) this.post({ type: "exited", message: this.exitMessage });
 	}
 
 	private onPanelDisposed(): void {
+		clearTimeout(this.pageTimer);
 		this.disposed = true;
 		this.ready = false;
 		if (this.proc && !this.procExited) this.proc.kill();
@@ -515,6 +664,11 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 		} catch (err) {
 			this.log.warn(`[${this.launch.label}] could not open ${url}: ${err}`);
 		}
+	}
+
+	/** The process this host started, while it runs. */
+	get pid(): number | undefined {
+		return this.procExited ? undefined : this.proc?.pid || undefined;
 	}
 
 	/** omp was started; false while Tern loads and when it could not draw the session. */

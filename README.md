@@ -40,6 +40,7 @@ Set `omp.renderer` to `tern`, or run **OMP: New Session in Tern** for one sessio
 
 - **First use downloads Tern's renderer**, about 120 MB, from Tern's release server into VS Code's storage for this extension. omp-manager checks the files against hashes pinned in the extension, so it only runs the Tern build it was tested with.
 - **It needs WebGPU.** Without a graphics adapter, for example over a remote desktop or with GPU acceleration turned off, the tab says so and offers to reopen the session in a VS Code terminal.
+- **A graphics driver reset does not end a session.** The tab loads Tern again and omp goes on. When VS Code's graphics stay broken after the reset, the tab offers **Restart VS Code's Graphics**: every VS Code window redraws once, and nothing in them ends.
 - **Each tab costs memory:** about 340 MB for the first and 100 MB or more for each further one, plus GPU memory.
 - **Editor area only.** Tern sessions ignore `omp.terminalLocation`; **Open in Panel** always opens a terminal.
 - **Closing the tab ends its omp**, without asking. Reloading the window ends it too, and restore opens it again with `--resume`, as for a terminal.

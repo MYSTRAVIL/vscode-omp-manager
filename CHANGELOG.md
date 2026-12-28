@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.16.0
+
+- A Tern session starts even when its tab does not draw for a while. omp used to wait for the tab, so a session started from another program, such as omp-remote on a phone, could take over a minute or never start. It now starts after 10 seconds without the tab, and the tab shows all of it once it draws.
+- **Reopen in VS Code Terminal** works before the first prompt too. Until now omp could end with an error, because the session had no file to resume yet.
+- A Tern session comes back by itself after a graphics driver reset. Until now all Tern tabs went blank and stayed so, while omp ran on unseen. A hidden tab comes back when you open it.
+- When VS Code finds no graphics adapter after such a reset, a Tern tab offers **Restart VS Code's Graphics**. Every window redraws once and all sessions keep running. The tab also keeps looking for an adapter and draws as soon as there is one.
+- `Shift+Enter` starts a new line again in a Tern session after **Developer: Reload Webviews**. Until now it sent the prompt. The session also shows at once, not only after a key.
+
 ## 0.15.0
 
 - Each account's row in the usage view shows its own pace beside the percent: `−20` is 20 points under an even pace, `+12` is 12 over. The number turns to the warning color when that account will run out before its reset.

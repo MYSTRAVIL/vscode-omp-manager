@@ -497,7 +497,9 @@ export class SessionTracker implements vscode.Disposable {
 		if (this.disposed) return;
 		if (this.tracked.includes(entry)) this.untrack(entry);
 		this.log.info(`[${entry.key.slice(0, 8)}] reopening in a VS Code terminal`);
-		this.launch({ ...entry.opts, cwd: entry.cwd || entry.opts?.cwd, sessionFile: entry.sessionFile, renderer: "terminal", preserveFocus: false });
+		// omp writes the file with the first prompt; without one there is nothing to resume, and omp would refuse to.
+		const sessionFile = entry.sessionFile && fileExists(entry.sessionFile) ? entry.sessionFile : undefined;
+		this.launch({ ...entry.opts, cwd: entry.cwd || entry.opts?.cwd, sessionFile, renderer: "terminal", preserveFocus: false });
 	}
 
 	private since(entry: Tracked): string {
@@ -720,7 +722,10 @@ export class SessionTracker implements vscode.Disposable {
 	}
 
 	private hostPidOf(entry: Tracked): number | undefined {
-		return entry.hostPid ?? (entry.host instanceof TerminalHost ? this.pids.get(entry.host.terminal) : undefined);
+		if (entry.hostPid !== undefined) return entry.hostPid;
+		if (entry.host instanceof TerminalHost) return this.pids.get(entry.host.terminal);
+		// A Tern tab that first found no graphics adapter starts omp after its `processId` settled.
+		return entry.host instanceof TernHost ? entry.host.pid : undefined;
 	}
 
 	/** Notices omps that died without a word: killed, crashed, or gone with their launcher. */
