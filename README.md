@@ -47,6 +47,7 @@ Set `omp.renderer` to `tern`, or run **OMP: New Session in Tern** for one sessio
 - **Keys go to omp**, including `Ctrl+P` and `Ctrl+W`. `Ctrl+C` copies when text is selected in the tab and goes to omp when nothing is; `Ctrl+Shift+C` always copies. Tern keeps the selection after a copy; a click in the tab clears it. The keys in `omp.tern.vscodeKeys` go to VS Code instead: by default the Command Palette, tab switching, the side bar views and this extension's `Ctrl+Alt+O` keys. `Ctrl+V` pastes text; with a picture on the clipboard, omp attaches the picture. `Shift+Enter` starts a new line in the prompt.
 - **omp runs with mouse tracking off** in a Tern tab, whatever `tui.mouse` says in your omp config, so the mouse wheel scrolls the tab. Clicks on omp's cards and links still work: Tern hands them to omp itself. omp-manager passes this as a `--config` overlay file in its storage folder, and only to Tern sessions; terminal sessions keep your setting.
 - **The chat is a reading column** about 880 pixels wide, centered in the tab, as in Tern. Set `omp.tern.chatWidth` to `full` to use the tab's whole width; open Tern tabs change at once.
+- **Choose how the chat looks.** `omp.tern.chatStyle` picks one of Tern's three styles, `omp.tern.foldWork` groups tool calls under one line, and `omp.tern.foldThinking` folds omp's thoughts. Open Tern tabs change at once.
 - Links to web pages open in your browser, and links to files open in the editor.
 - Scripts that Tern's built-in fonts lack, such as Chinese, Japanese and Korean, load from Noto fonts on GitHub the first time they appear.
 
@@ -77,6 +78,9 @@ On macOS, use `Cmd` instead of `Ctrl`.
 | `omp.terminalLocation` | `editor` | Open terminal sessions in the `editor` area or the `panel`. VS Code starts an editor terminal only once its tab is laid out, so it can appear a moment later than a panel one. Tern sessions always open in the editor area. |
 | `omp.tern.vscodeKeys` | Command Palette, tab switching, side bar views, `Ctrl+Alt+O` keys | Keys that go to VS Code instead of omp in a Tern session, in keybinding spelling such as `ctrl+shift+p`. A two-part entry such as `ctrl+k ctrl+s` sends the next key to VS Code too. |
 | `omp.tern.chatWidth` | `reading` | How wide omp's chat is in a Tern session: Tern's `reading` column, about 880 pixels, or the tab's `full` width. |
+| `omp.tern.chatStyle` | `reader` | How omp's chat looks in a Tern session: `reader`, a conversation to read; `spine`, a timeline with every message and tool call as a point on one line; or `console`, omp's terminal look, which has its own width. |
+| `omp.tern.foldWork` | `true` | Group omp's tool calls and thoughts in a Tern session under one "Worked for …" line, with one row per step. `false` shows each tool call on its own. |
+| `omp.tern.foldThinking` | `false` | Fold each of omp's thoughts in a Tern session to a "Thought for 5s" row that opens with a click. `false` shows them in full. |
 | `omp.terminalIcon` | `sparkle` | Codicon id for omp terminal tabs. |
 | `omp.terminalColor` | empty | Theme color id for omp terminal tabs, for example `terminal.ansiMagenta`. |
 | `omp.restoreOnStartup` | `always` | Reopen the sessions that were open when VS Code closed: `always`, `ask`, or `never`. |

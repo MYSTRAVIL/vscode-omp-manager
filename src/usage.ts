@@ -49,18 +49,7 @@ export function clock(at: number, now: number): string {
  */
 export function verdictText(meter: Meter, pace: boolean): string | undefined {
 	const verdict = meter.verdict;
-	const problem = verdict?.kind === "runsOut" || verdict?.kind === "usedUp";
-	if (!pace) return problem ? verdict.text : undefined;
-	// "over pace" is what the package says when it cannot tell the time a limit runs out.
-	return problem && verdict.text !== "over pace" ? verdict.text : meter.pace;
-}
-
-/** The distance from an even pace in points, such as "−20" for 20 under it. A used up limit has none to print. */
-function pacePoints(meter: Meter): string | undefined {
-	if (meter.pace === undefined || meter.elapsed === undefined || meter.verdict?.kind === "usedUp") return undefined;
-	// Rounded as the package rounds the pace.
-	const under = Math.round((meter.elapsed - meter.used) * 100);
-	return under > 0 ? `−${under}` : under < 0 ? `+${-under}` : "0";
+	return pace || verdict?.kind === "runsOut" || verdict?.kind === "usedUp" ? verdict?.text : undefined;
 }
 
 /** The percent to print: a reading from before its reset says nothing about now. */
@@ -200,7 +189,7 @@ export function usageGroups(views: readonly ProviderView[], now: number, options
 								tip: pace(a),
 								account: a.account,
 								inUse: a.inUse,
-								pace: options.showPace ? pacePoints(a) : undefined,
+								pace: options.showPace ? a.pacePoints : undefined,
 								runsOut: a.verdict?.kind === "runsOut",
 							})),
 				};

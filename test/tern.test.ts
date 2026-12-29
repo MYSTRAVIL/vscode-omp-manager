@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { mergeEnv } from "../src/config";
 import { drawsWithoutGpu, findGpuProcess, parsePs } from "../src/gpuProcess";
 import * as vscode from "vscode";
-import { findKeyboardQuery, parseTitles, pasteLineBreaks, splitLocation, ternChatWidth, TernHost } from "../src/tern";
+import { findKeyboardQuery, parseTitles, pasteLineBreaks, splitLocation, ternChat, TernHost } from "../src/tern";
 import { checkAsset, olderVersion, TERN_VERSION } from "../src/ternAssets";
 import { TerminalModes } from "../src/ternModes";
 
@@ -90,14 +90,19 @@ test("a multi-line paste reaches omp with carriage returns, and only pastes chan
 	assert.equal(pasteLineBreaks("\x1b[200~\x1b[201~"), "\x1b[200~\x1b[201~", "a picture");
 });
 
-test("every omp.tern.chatWidth choice reaches Tern as is, and anything else is Tern's reading column", () => {
+test("every choice of the Tern chat settings reaches Tern as is, and anything else is Tern's own default", () => {
 	const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "..", "package.json"), "utf8"));
-	const sections: { properties: Record<string, { enum?: unknown[]; default?: unknown }> }[] = manifest.contributes.configuration;
-	const setting = sections.map((s) => s.properties["omp.tern.chatWidth"]).find(Boolean);
-	assert.deepEqual(setting?.enum?.map(ternChatWidth), setting?.enum, "Tern's embed takes only reading and full");
-	assert.equal(ternChatWidth(setting?.default), "reading");
-	assert.equal(ternChatWidth("wide"), "reading", "a hand-edited value Tern does not know");
-	assert.equal(ternChatWidth(undefined), "reading");
+	const sections: { properties: Record<string, { type?: string; enum?: unknown[]; default?: unknown }> }[] = manifest.contributes.configuration;
+	const own = { chatWidth: "reading", chatStyle: "reader", foldWork: true, foldThinking: false };
+	assert.deepEqual(ternChat(() => undefined), own);
+	assert.deepEqual(ternChat(() => "wide"), own, "a hand-edited value Tern does not know");
+	for (const name of Object.keys(own) as (keyof typeof own)[]) {
+		const setting = sections.map((s) => s.properties[`omp.tern.${name}`]).find(Boolean);
+		assert.equal(setting?.default, own[name], name);
+		const choices = setting?.enum ?? (setting?.type === "boolean" ? [true, false] : []);
+		assert.ok(choices.length > 1, name);
+		for (const choice of choices) assert.deepEqual(ternChat((n) => (n === name ? choice : undefined)), { ...own, [name]: choice });
+	}
 });
 
 const HELLO = '{"r":"hello","v":1,"term":"tern","kinds":["text"],"cols":200,"dark":true}';
@@ -185,6 +190,15 @@ test("output past the limit is dropped for a page that never drew, and omp then 
 	assert.equal(tern.shown(), "\x1b[>1u", "only omp's modes");
 	tern.page({ type: "mounted" });
 	assert.match(tern.writes.at(-1) ?? "", /"ev":"error"/);
+});
+
+test("a hello kept from another Tern version does not answer omp", (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const tern = fakeTern({ version: "1.0.2", reply: HELLO });
+	t.after(() => tern.host.dispose());
+	t.mock.timers.tick(10_000);
+	tern.print(QUERY);
+	assert.deepEqual(tern.writes, []);
 });
 
 test("a page that draws in time starts omp at its size, and its hello is kept for this Tern version", (t) => {

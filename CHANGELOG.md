@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.17.0
+
+- Tern sessions use Tern 1.0.7. Long chats no longer freeze or stutter, typed text no longer disappears for a moment while omp is busy, and old messages no longer come back after omp compacted a chat. Wide tables scroll sideways instead of squeezing their text. The first Tern session after the update downloads it, about 125 MB, and removes the old version.
+- New setting `omp.tern.chatStyle` for the look of omp's chat in a Tern session: `reader` as before, `spine` for a timeline, or `console` for omp's terminal look.
+- New setting `omp.tern.foldWork`. Turn it off to show each tool call on its own instead of one row per step under a "Worked for …" line.
+- New setting `omp.tern.foldThinking`. Turn it on to fold each of omp's thoughts to one row that opens with a click.
+- A change to any of the three applies to open Tern tabs at once.
+
 ## 0.16.0
 
 - A Tern session starts even when its tab does not draw for a while. omp used to wait for the tab, so a session started from another program, such as omp-remote on a phone, could take over a minute or never start. It now starts after 10 seconds without the tab, and the tab shows all of it once it draws.

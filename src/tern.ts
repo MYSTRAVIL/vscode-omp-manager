@@ -150,10 +150,26 @@ export function splitLocation(target: string): { file: string; line?: number; co
 	return { file: m[1], line: Number(m[2]), column: m[3] ? Number(m[3]) : undefined };
 }
 
-/** The `omp.tern.chatWidth` value for Tern: `full`, else Tern's reading column. */
-export function ternChatWidth(value: unknown): "reading" | "full" {
-	return value === "full" ? "full" : "reading";
+/** How Tern shows omp's chat, by the names of Tern's `mountSurface` options. */
+export interface TernChat {
+	chatWidth: "reading" | "full";
+	chatStyle: "reader" | "spine" | "console";
+	foldWork: boolean;
+	foldThinking: boolean;
 }
+
+/** The chat settings under `omp.tern.` for Tern. A value Tern does not know counts as Tern's own default. */
+export function ternChat(setting: (name: keyof TernChat) => unknown): TernChat {
+	const style = setting("chatStyle");
+	return {
+		chatWidth: setting("chatWidth") === "full" ? "full" : "reading",
+		chatStyle: style === "spine" || style === "console" ? style : "reader",
+		foldWork: setting("foldWork") !== false,
+		foldThinking: setting("foldThinking") === true,
+	};
+}
+
+const CHAT_SETTINGS = ["chatWidth", "chatStyle", "foldWork", "foldThinking"].map((name) => `omp.tern.${name}`);
 
 function themeKind(): "dark" | "light" {
 	const kind = vscode.window.activeColorTheme.kind;
@@ -299,7 +315,7 @@ export class TernHost implements SessionHost, vscode.Disposable {
 			vscode.window.onDidChangeActiveColorTheme(() => this.post({ type: "theme", theme: themeKind() })),
 			vscode.workspace.onDidChangeConfiguration((e) => {
 				if (e.affectsConfiguration("omp.tern.vscodeKeys")) this.post({ type: "keys", chords: this.chords() });
-				if (e.affectsConfiguration("omp.tern.chatWidth")) this.post({ type: "chatWidth", chatWidth: this.chatWidth() });
+				if (CHAT_SETTINGS.some((name) => e.affectsConfiguration(name))) this.post({ type: "chat", chat: this.chat() });
 			}),
 		);
 	}
@@ -367,8 +383,9 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 		return chords;
 	}
 
-	private chatWidth() {
-		return ternChatWidth(vscode.workspace.getConfiguration("omp").get<unknown>("tern.chatWidth"));
+	private chat() {
+		const config = vscode.workspace.getConfiguration("omp.tern");
+		return ternChat((name) => config.get<unknown>(name));
 	}
 
 	private onMessage(m: { type?: string; [key: string]: unknown }): void {
@@ -464,7 +481,7 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 		}
 		const webview = this.panel.webview;
 		const [glue, wasm] = TERN_ASSETS.map((a) => webview.asWebviewUri(vscode.Uri.file(path.join(dir, a.name))).toString());
-		this.post({ type: "start", glue, wasm, theme: themeKind(), chords: this.chords(), chatWidth: this.chatWidth() });
+		this.post({ type: "start", glue, wasm, theme: themeKind(), chords: this.chords(), chat: this.chat() });
 	}
 
 	private fail(): void {

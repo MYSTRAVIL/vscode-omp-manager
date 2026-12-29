@@ -112,7 +112,7 @@ test("an account's row says its own pace, and marks the one that runs out while 
 	// Over pace, but the first account resets before the total could run out: no time to give.
 	const over = [report("first", [limit("week", 0.9, NOW + HOUR)]), report("second", [limit("week", 0.5, NOW + 6 * DAY)])] as const;
 	assert.match(week(...over).note ?? "", /^\d+% over pace$/);
-	assert.equal(week(...over, { showPace: false }).note, "over pace");
+	assert.match(week(...over, { showPace: false }).note ?? "", /^\d+% over pace$/);
 });
 
 test("limits fold under a key of their own in the limits layout, and not at all in the accounts layout", () => {

@@ -2,7 +2,7 @@
   "name": "omp-manager",
   "displayName": "OMP Session Manager",
   "description": "Oh My Pi sidebar: usage limits, session history, one-click resume, and terminal restore across VS Code restarts.",
-  "version": "0.16.0",
+  "version": "0.17.0",
   "publisher": "mystravil",
   "license": "MIT",
   "repository": {
@@ -361,6 +361,31 @@
             "default": "reading",
             "markdownDescription": "How wide omp's chat is in a Tern session. A change applies to open Tern tabs at once."
           },
+          "omp.tern.chatStyle": {
+            "type": "string",
+            "enum": [
+              "reader",
+              "spine",
+              "console"
+            ],
+            "enumDescriptions": [
+              "A conversation to read: prose in a column, tool calls as quiet rows.",
+              "A timeline: every message and tool call is a point on one line.",
+              "omp's terminal look: one monospace font and a prompt line. It has its own width, so `omp.tern.chatWidth` does nothing."
+            ],
+            "default": "reader",
+            "markdownDescription": "How omp's chat looks in a Tern session. A change applies to open Tern tabs at once."
+          },
+          "omp.tern.foldWork": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "Group omp's tool calls and thoughts in a Tern session under one \"Worked for …\" line, with one row per step. Turn it off to show each tool call on its own. A change applies to open Tern tabs at once."
+          },
+          "omp.tern.foldThinking": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "Fold each of omp's thoughts in a Tern session to a \"Thought for 5s\" row that opens with a click. Off shows the thoughts in full. A change applies to open Tern tabs at once."
+          },
           "omp.terminalIcon": {
             "type": "string",
             "default": "sparkle",
@@ -606,6 +631,6 @@
     "typescript": "^5.6.0"
   },
   "dependencies": {
-    "@mystravil/omp-usage": "0.3.2"
+    "@mystravil/omp-usage": "0.4.0"
   }
 }

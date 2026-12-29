@@ -13,7 +13,7 @@ import { pipeline } from "node:stream/promises";
  * The Tern web build Tern sessions run. A version can leave build.stencil.so again, as 0.9.61 did
  * (checked 2026-12-23), so check that both files of this one are still there before a release.
  */
-export const TERN_VERSION = "1.0.2";
+export const TERN_VERSION = "1.0.7";
 const BASE_URL = `https://build.stencil.so/web/tern/${TERN_VERSION}/`;
 
 export interface TernAsset {
@@ -23,8 +23,8 @@ export interface TernAsset {
 }
 
 export const TERN_ASSETS: readonly TernAsset[] = [
-	{ name: "stencil_tern_web.js", size: 127_624, sha256: "44f73326c87f6298645b53c18a87f4611c15a68cc551419aca320890e2014fd8" },
-	{ name: "stencil_tern_web_bg.wasm", size: 120_385_293, sha256: "e3486a9bf04a2b127925f1e977856744c42b43ae4114351c46481962a0341dfa" },
+	{ name: "stencil_tern_web.js", size: 127_624, sha256: "0bee51867003649c8d589498a375204b0138caa183d6ec0c779686f8049e505a" },
+	{ name: "stencil_tern_web_bg.wasm", size: 123_243_835, sha256: "c5c6b38d5d66523ccd3f92529f7f9b5c07c584594875c781a72777dd235ee78d" },
 ];
 
 export type AssetState = "ok" | "missing" | "corrupt";

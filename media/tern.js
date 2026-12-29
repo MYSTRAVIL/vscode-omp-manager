@@ -38,8 +38,20 @@ document.addEventListener("securitypolicyviolation", (e) => post({ type: "log", 
 /** @type {any} */
 let surface;
 let starting = false;
-/** `reading` or `full`, from `omp.tern.chatWidth`. */
-let chatWidth = "reading";
+
+/** How Tern shows omp's chat, from the settings under `omp.tern.`. @typedef {{ chatWidth: string, chatStyle: string, foldWork: boolean, foldThinking: boolean }} Chat */
+/** What the settings say. @type {Chat} */
+let chat;
+/** What the surface shows. @type {Chat} */
+let shownChat;
+function applyChat() {
+	if (!surface) return;
+	if (chat.chatWidth !== shownChat.chatWidth) surface.setChatWidth(chat.chatWidth);
+	if (chat.chatStyle !== shownChat.chatStyle) surface.setChatStyle(chat.chatStyle);
+	if (chat.foldWork !== shownChat.foldWork) surface.setFoldWork(chat.foldWork);
+	if (chat.foldThinking !== shownChat.foldThinking) surface.setFoldThinking(chat.foldThinking);
+	shownChat = chat;
+}
 
 function focus() {
 	// Characters reach Tern only through its hidden text field beside the canvas, which is aria-hidden
@@ -233,10 +245,10 @@ function watchStart() {
 	};
 }
 
-/** @param {{ glue: string, wasm: string, theme: string, chords: KeySpec[][], chatWidth: string }} m */
+/** @param {{ glue: string, wasm: string, theme: string, chords: KeySpec[][], chat: Chat }} m */
 async function start(m) {
 	chords = m.chords;
-	chatWidth = m.chatWidth;
+	chat = m.chat;
 	if (surface || starting) return;
 	starting = true;
 	showStatus("Starting Tern…");
@@ -257,10 +269,10 @@ async function start(m) {
 		await init({ module_or_path: m.wasm });
 		reached("mounting");
 		canvas.addEventListener("stencil-crash", (e) => fail(`Tern stopped after an error: ${/** @type {CustomEvent} */ (e).detail}`));
-		const width = chatWidth;
+		shownChat = chat;
 		surface = await mountSurface(canvas, {
 			theme: m.theme,
-			chatWidth: width,
+			...shownChat,
 			onWrite: send,
 			onResize: (/** @type {number} */ cols, /** @type {number} */ rows) => {
 				reached();
@@ -268,8 +280,8 @@ async function start(m) {
 			},
 			onOpenUrl: (/** @type {string} */ url) => post({ type: "openUrl", url }),
 		});
-		// The setting changed while Tern mounted.
-		if (chatWidth !== width) surface.setChatWidth(chatWidth);
+		// The settings changed while Tern mounted.
+		applyChat();
 		for (const data of early) surface.feedRaw(data);
 		early = undefined;
 		status.className = "";
@@ -299,9 +311,9 @@ window.addEventListener("message", (e) => {
 		case "keys":
 			chords = m.chords;
 			break;
-		case "chatWidth":
-			chatWidth = m.chatWidth;
-			surface?.setChatWidth(chatWidth);
+		case "chat":
+			chat = m.chat;
+			applyChat();
 			break;
 		case "focus":
 			focus();
