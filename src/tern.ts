@@ -5,7 +5,7 @@ import * as vscode from "vscode";
 import type { SessionHost } from "./hosts";
 import type { Pty, PtyOptions } from "./pty";
 import { restartGpuProcess } from "./gpuProcess";
-import { checkAsset, ensureTernAssets, TERN_ASSETS, TERN_VERSION } from "./ternAssets";
+import { checkAsset, ensureTernAssets, removeOldVersions, TERN_ASSETS, TERN_VERSION } from "./ternAssets";
 import { parseChords } from "./ternKeys";
 import { TerminalModes } from "./ternModes";
 
@@ -205,7 +205,10 @@ function ternAssets(storage: vscode.Uri): Promise<string> {
 		);
 	})();
 	// A failed or cancelled download is tried again by the next Tern session.
-	assets.catch(() => (assets = undefined));
+	assets.then(
+		() => removeOldVersions(storage.fsPath),
+		() => (assets = undefined),
+	);
 	return assets;
 }
 

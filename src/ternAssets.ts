@@ -114,6 +114,29 @@ export function olderVersion(a: string, b: string): boolean {
 	return false;
 }
 
+// Windows go on with the omp-manager they started with until they reload, and with its Tern version. So an
+// older version stays this long after a newer one first saw it. The file in its folder has the time.
+const KEEP_OLD_MS = 14 * 24 * 60 * 60 * 1000;
+const SUPERSEDED = "superseded";
+
+/** Removes the folders under `root` of older Tern versions that no window should still use. */
+export function removeOldVersions(root: string, now = Date.now()): void {
+	const tern = path.join(root, "tern");
+	// After a downgrade this version is in use again.
+	fs.rmSync(path.join(tern, TERN_VERSION, SUPERSEDED), { force: true });
+	for (const name of fs.readdirSync(tern)) {
+		if (!olderVersion(name, TERN_VERSION)) continue;
+		const dir = path.join(tern, name);
+		const mark = path.join(dir, SUPERSEDED);
+		try {
+			if (!fs.existsSync(mark)) fs.writeFileSync(mark, "");
+			else if (now - fs.statSync(mark).mtimeMs > KEEP_OLD_MS) fs.rmSync(dir, { recursive: true, force: true });
+		} catch {
+			// Another window removes it too, or holds a file of it open. The next window tries again.
+		}
+	}
+}
+
 export interface EnsureOptions {
 	signal: AbortSignal;
 	/** Reports download progress as a fraction of all bytes still to fetch, when anything needs fetching. */
@@ -122,8 +145,7 @@ export interface EnsureOptions {
 
 /**
  * The folder holding the pinned Tern assets under `root` (the extension's global storage), after
- * downloading any that are missing or do not match. Removes the folders of older versions, which a
- * window still running an older omp-manager would download again.
+ * downloading any that are missing or do not match.
  */
 export async function ensureTernAssets(root: string, { signal, onProgress }: EnsureOptions): Promise<string> {
 	const dir = path.join(root, "tern", TERN_VERSION);
@@ -149,9 +171,6 @@ export async function ensureTernAssets(root: string, { signal, onProgress }: Ens
 				onProgress?.(done, total);
 			});
 		}
-	}
-	for (const name of fs.readdirSync(path.join(root, "tern"))) {
-		if (olderVersion(name, TERN_VERSION)) fs.rmSync(path.join(root, "tern", name), { recursive: true, force: true });
 	}
 	return dir;
 }

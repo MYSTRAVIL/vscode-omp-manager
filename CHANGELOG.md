@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.17.1
+
+- After an update, windows you have not reloaded yet keep their Tern version. In 0.17.0 the first Tern session in an updated window removed the old version at once, so the next Tern tab in another window failed to draw. The old version, about 120 MB, now goes 14 days after the update.
+
 ## 0.17.0
 
 - Tern sessions use Tern 1.0.7. Long chats no longer freeze or stutter, typed text no longer disappears for a moment while omp is busy, and old messages no longer come back after omp compacted a chat. Wide tables scroll sideways instead of squeezing their text. The first Tern session after the update downloads it, about 125 MB, and removes the old version.

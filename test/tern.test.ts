@@ -8,7 +8,7 @@ import { mergeEnv } from "../src/config";
 import { drawsWithoutGpu, findGpuProcess, parsePs } from "../src/gpuProcess";
 import * as vscode from "vscode";
 import { findKeyboardQuery, parseTitles, pasteLineBreaks, splitLocation, ternChat, TernHost } from "../src/tern";
-import { checkAsset, olderVersion, TERN_VERSION } from "../src/ternAssets";
+import { checkAsset, olderVersion, removeOldVersions, TERN_VERSION } from "../src/ternAssets";
 import { TerminalModes } from "../src/ternModes";
 
 test("window titles come from OSC 0 and 2 with either terminator, the last one wins", () => {
@@ -244,6 +244,32 @@ test("only older Tern versions count as older, so two omp-manager versions do no
 	assert.equal(olderVersion("1.0.0", "0.9.60"), false, "a newer window's version stays");
 	assert.equal(olderVersion("0.9.60", "0.9.60"), false);
 	assert.equal(olderVersion("notes", "0.9.60"), false, "anything else stays");
+});
+
+test("an older Tern version stays 14 days after a newer one first saw it, for windows not reloaded yet", (t) => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-tern-old-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	for (const name of ["1.0.2", TERN_VERSION, "99.0.0", "notes"]) fs.mkdirSync(path.join(root, "tern", name), { recursive: true });
+	const left = () => fs.readdirSync(path.join(root, "tern")).sort();
+	const all = left();
+	const day = 24 * 60 * 60 * 1000;
+	const now = Date.now();
+	removeOldVersions(root, now + 100 * day);
+	assert.deepEqual(left(), all, "the first sight only notes the time, however old the folder is");
+	removeOldVersions(root, now + 13 * day);
+	assert.deepEqual(left(), all);
+	removeOldVersions(root, now + 15 * day);
+	assert.deepEqual(left(), all.filter((n) => n !== "1.0.2"), "a newer window's version and other folders stay");
+});
+
+test("a Tern version in use again after a downgrade starts its 14 days anew", (t) => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-tern-old-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const mark = path.join(root, "tern", TERN_VERSION, "superseded");
+	fs.mkdirSync(path.dirname(mark), { recursive: true });
+	fs.writeFileSync(mark, "");
+	removeOldVersions(root);
+	assert.equal(fs.existsSync(mark), false);
 });
 
 test("on Windows a Tern session's PATH from omp.env replaces the inherited Path, as in a VS Code terminal", { skip: process.platform !== "win32" }, () => {
