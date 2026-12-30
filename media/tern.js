@@ -228,6 +228,400 @@ function watchDevices() {
 	};
 }
 
+// ---- Embeds ----
+
+// omp asks Tern for a live page for every `<iframe>` of a reply. Tern's web build has no web views: it only draws
+// a box with "Loading…". So this page puts a frame over that box. Tern mirrors what it draws in transparent
+// elements for screen readers, and those tell where the box is and what lies over it. The host gives every embed a
+// caption of its own (src/embeds.ts), by which its box is found, and serves local files, whose `file:` address no
+// webview can load.
+
+/**
+ * `spot`: where Tern last said it is. `at`: where it shows now, and what covers it there. `chat`: the wheel scrolls the chat and a click only
+ * gives it the keyboard, until it has it.
+ * @typedef {{ name: string, id: number, url: string, frame: HTMLIFrameElement, media: boolean, sound: boolean, chat: boolean, playing: boolean, t: number, spot?: Spot, at?: { box: DOMRect, holes: DOMRect[] } }} Embed
+ */
+/** `whole`: the box. `bounds`: the part of the page it can show in. `covers`: what Tern draws over the chat. @typedef {{ whole: DOMRect, bounds: DOMRect, covers: DOMRect[] }} Spot */
+/** The address of each embed by its caption, from the host. @type {Map<string, string>} */
+const addresses = new Map();
+/** The embeds with a frame, by caption, the one shown last at the end. @type {Map<string, Embed>} */
+const embeds = new Map();
+/** Where the user stopped, by address. @type {Map<string, number>} */
+const stoppedAt = new Map();
+/** Frames kept at once. Hidden ones over this end, and load again when they show. */
+const MAX_FRAMES = 6;
+let embedIds = 0;
+
+const stage = /** @type {HTMLElement} */ (document.getElementById("stage"));
+const layer = /** @type {HTMLElement} */ (document.getElementById("embeds"));
+const dock = /** @type {HTMLElement} */ (document.getElementById("dock"));
+/** The embed that plays in the corner. @type {Embed | undefined} */
+let docked;
+
+const pause = (/** @type {Embed} */ embed) => embed.frame.contentWindow?.postMessage({ omp: "pause" }, "*");
+/** @type {HTMLElement} */ (dock.querySelector("button")).addEventListener("click", () => {
+	if (docked) {
+		pause(docked);
+		docked.playing = false;
+	}
+	showEmbeds();
+	focus();
+});
+
+const themeColor = (/** @type {string} */ name) => getComputedStyle(document.documentElement).getPropertyValue(`--vscode-${name}`).trim();
+
+/** @param {string} name @param {string} url @returns {Embed} */
+function openEmbed(name, url) {
+	for (const old of [...embeds.values()]) {
+		if (embeds.size < MAX_FRAMES) break;
+		if (old.at || old.playing) continue;
+		if (old.media) stoppedAt.set(old.url, old.t);
+		old.frame.remove();
+		embeds.delete(old.name);
+	}
+	const frame = document.createElement("iframe");
+	frame.title = name;
+	frame.allow = "autoplay; clipboard-write";
+	frame.referrerPolicy = "no-referrer";
+	const local = /^file:/i.test(url);
+	const embed = { name, id: ++embedIds, url, frame, media: false, sound: false, chat: !local, playing: false, t: 0 };
+	// A local page gets an origin of its own, so it reaches neither this page nor other embeds. A web page keeps
+	// the origin it has, which is not ours.
+	frame.setAttribute("sandbox", local ? "allow-scripts allow-forms" : "allow-scripts allow-forms allow-same-origin");
+	layer.append(frame);
+	if (local) {
+		const theme = {
+			scheme: /vscode-(high-contrast-)?light/.test(document.body.className) ? "light" : "dark",
+			bg: themeColor("editor-background"),
+			fg: themeColor("editor-foreground"),
+			border: themeColor("editorWidget-border"),
+			accent: themeColor("focusBorder"),
+			hover: themeColor("toolbar-hoverBackground"),
+		};
+		post({ type: "embed", id: embed.id, url, theme });
+	} else frame.src = url;
+	return embed;
+}
+
+/** The host serves a local embed. @param {{ id: number, src: string, media: boolean, sound: boolean }} m */
+function embedServed(m) {
+	const embed = [...embeds.values()].find((e) => e.id === m.id);
+	if (!embed) return;
+	embed.media = m.media;
+	embed.sound = m.sound;
+	const t = stoppedAt.get(embed.url);
+	embed.frame.src = m.src + (t ? `#t=${t.toFixed(2)}` : (/#.*$/s.exec(embed.url)?.[0] ?? ""));
+}
+
+/** @param {DOMRect} a @param {DOMRect} b */
+function overlap(a, b) {
+	const x = Math.max(a.left, b.left);
+	const y = Math.max(a.top, b.top);
+	return new DOMRect(x, y, Math.max(0, Math.min(a.right, b.right) - x), Math.max(0, Math.min(a.bottom, b.bottom) - y));
+}
+
+/** Where a box is, and what Tern draws over it: elements after it, or after what holds it. @param {Element} el @returns {Spot} */
+function spotOf(el) {
+	const page = stage.getBoundingClientRect();
+	/** @type {DOMRect[]} */
+	const covers = [];
+	/** What holds the box, from the inside out. @type {DOMRect[]} */
+	const holders = [];
+	const cover = (/** @type {Element} */ over, /** @type {DOMRect} */ under) => {
+		const rect = over.getBoundingClientRect();
+		// A layer for menus and dialogs spans the window and is empty most of the time.
+		if (rect.width >= page.width && rect.height >= page.height && [null, "group"].includes(over.getAttribute("role"))) for (const child of over.children) cover(child, under);
+		// What only follows in the chat, such as the next paragraph, lies beside it and scrolls with it.
+		else if (overlap(rect, under).width && overlap(rect, under).height) covers.push(rect);
+	};
+	for (let at = el; at.parentElement && at.parentElement !== stage; at = at.parentElement) {
+		const rect = at.getBoundingClientRect();
+		if (at !== el) holders.push(rect);
+		for (let next = at.nextElementSibling; next; next = next.nextElementSibling) cover(next, rect);
+	}
+	// Down to what scrolls: it sticks out of what holds it, or is a part of the chat.
+	let bounds = page;
+	for (const rect of holders.reverse()) {
+		if (rect.top < bounds.top - 1 || rect.bottom > bounds.bottom + 1 || rect.height < page.height / 2) break;
+		bounds = rect;
+	}
+	return { whole: el.getBoundingClientRect(), bounds, covers };
+}
+
+/** How far the chat has scrolled since Tern last said where the boxes are. */
+let scrolled = 0;
+
+/** Puts an embed's frame where its box is now. @param {Embed} embed @param {Spot} spot */
+function placeEmbed(embed, spot) {
+	const whole = new DOMRect(spot.whole.left, spot.whole.top + scrolled, spot.whole.width, spot.whole.height);
+	const box = overlap(whole, spot.bounds);
+	const holes = spot.covers.map((c) => overlap(c, box)).filter((h) => h.width > 0 && h.height > 0);
+	const parts = cut(box, holes);
+	const shows = parts.reduce((sum, p) => sum + p.width * p.height, 0) / (whole.width * whole.height);
+	// Mostly scrolled away counts as gone for one that plays.
+	embed.at = shows > (embed.playing ? 0.25 : 0) ? { box, holes } : undefined;
+	if (!embed.at) return;
+	const { style } = embed.frame;
+	style.left = `${whole.left}px`;
+	style.top = `${whole.top}px`;
+	style.width = `${whole.width}px`;
+	style.height = `${whole.height}px`;
+	style.clipPath = shows < 0.999 ? `path("${parts.map((r) => `M${r.left - whole.left} ${r.top - whole.top}h${r.width}v${r.height}h${-r.width}z`).join("")}")` : "";
+}
+
+/** Shows every embed in its place, or in the corner when it plays out of sight. */
+function showEmbeds() {
+	for (const embed of embeds.values()) {
+		if (embed.spot) placeEmbed(embed, embed.spot);
+		else embed.at = undefined;
+	}
+	const plays = [...embeds.values()].find((e) => e.playing && !e.at);
+	if (docked !== plays) {
+		docked = plays;
+		dock.hidden = !plays;
+		/** @type {HTMLElement} */ (dock.querySelector("span")).textContent = plays?.name ?? "";
+	}
+	for (const embed of embeds.values()) {
+		// Only styles change: a frame put elsewhere in the page would load again.
+		embed.frame.className = embed.at ? (embed.chat ? "chat" : "") : embed === docked ? `docked${embed.sound ? " sound" : ""}` : "gone";
+		if (!embed.at) embed.frame.style.clipPath = "";
+	}
+}
+
+/** Reads from Tern's mirror where the boxes of embeds are. @param {boolean} [settled] nothing has moved for a while */
+function findEmbeds(settled = false) {
+	if (!addresses.size) return;
+	/** @type {Map<string, Spot>} */
+	const spots = new Map();
+	for (const button of stage.querySelectorAll('[role="button"][aria-label]')) {
+		// Its caption follows the box, and its label ends with the caption in every language.
+		const name = button.nextElementSibling?.textContent ?? "";
+		if (addresses.has(name) && button.getAttribute("aria-label")?.endsWith(name)) spots.set(name, spotOf(button));
+	}
+	// While the chat moves, the mirror is a step behind what Tern draws, and the strip knows better, but for the
+	// parts of a pixel it rounds.
+	const [name, known] = [...embeds].find(([n, e]) => e.spot && spots.has(n)) ?? [];
+	const spot = name !== undefined && spots.get(name);
+	const off = known?.spot && spot ? known.spot.whole.top + scrolled - spot.whole.top : 0;
+	const moving = performance.now() - movedAt < STILL_MS;
+	if (moving && !lost && Math.abs(off) >= ROUNDING) scrolled = off;
+	else {
+		scrolled = 0;
+		// The last strip shows this position too, unless the mirror is the first to see a movement.
+		if (lastStrip && spot) {
+			if (lost || settled) Object.assign(lastStrip, { name, at: spot.whole.top });
+			else if (moving) lastStrip.at -= off;
+		}
+		lost = false;
+	}
+	for (const embed of embeds.values()) embed.spot = undefined;
+	for (const [name, spot] of spots) {
+		const top = spot.whole.top + scrolled;
+		if (top >= spot.bounds.bottom || top + spot.whole.height <= spot.bounds.top) continue;
+		const embed = embeds.get(name) ?? openEmbed(name, /** @type {string} */ (addresses.get(name)));
+		embed.spot = spot;
+		embeds.delete(name);
+		embeds.set(name, embed);
+	}
+	layer.classList.toggle("lost", lost);
+	showEmbeds();
+}
+
+// ---- Scrolling ----
+
+// Tern updates its mirror only four times a second while the user scrolls, so frames would trail the text. In
+// between, a strip of what Tern has drawn tells how far the chat moved: the shift that makes it match the last one.
+
+const STRIPS = 2;
+/** Width of a strip in the page, and in the copy. */
+const STRIP = 64;
+const COLUMNS = 4;
+const MAX_SHIFT = 400;
+/** The strip is read for this long after the last input or movement. */
+const WATCH_MS = 600;
+const copy = new OffscreenCanvas(STRIPS * COLUMNS, 1);
+const copied = /** @type {OffscreenCanvasRenderingContext2D} */ (copy.getContext("2d", { willReadFrequently: true }));
+/** @type {ReturnType<typeof readStrip>} */
+let lastStrip;
+let movedAt = -Infinity;
+/** The mirror is right again this long after the last movement. */
+const STILL_MS = 400;
+/** The strip can be this far off after many small movements. */
+const ROUNDING = 8;
+/** The strip matched nothing, so only the mirror knows where the chat is. */
+let lost = false;
+/** @type {ReturnType<typeof setTimeout> | undefined} */
+let stillTimer;
+let watchedUntil = -Infinity;
+/** Reads the strip from now on, first as it is before the input moves anything. */
+function watchScroll() {
+	if (performance.now() > watchedUntil && embeds.size) lastStrip = readStrip() ?? lastStrip;
+	watchedUntil = performance.now() + WATCH_MS;
+}
+for (const type of ["wheel", "keydown", "pointerdown", "pointermove"]) {
+	window.addEventListener(type, (e) => {
+		if (type !== "pointermove" || /** @type {PointerEvent} */ (e).buttons) watchScroll();
+	}, { capture: true, passive: true });
+}
+
+/** How far `now` moved against `last`, both `rows` high; undefined when they show different things. @param {Int16Array} now @param {Int16Array} last @param {number} rows */
+function shiftOf(now, last, rows) {
+	const width = STRIPS * COLUMNS;
+	/** The mean difference of a shift, given up above `limit`. */
+	const difference = (/** @type {number} */ by, /** @type {number} */ limit) => {
+		const from = Math.max(0, by);
+		const to = Math.min(rows, rows + by);
+		const most = limit * (to - from) * width;
+		let sum = 0;
+		for (let y = from; y < to; y++) {
+			for (let n = y * width, m = (y - by) * width, end = n + width; n < end; n++, m++) sum += Math.abs(now[n] - last[m]);
+			if (sum > most) return Infinity;
+		}
+		return sum / ((to - from) * width);
+	};
+	let least = difference(0, Infinity);
+	if (least < 0.05) return 0;
+	let best = 0;
+	const still = least;
+	const most = Math.min(MAX_SHIFT, rows >> 1);
+	for (let n = 1; n <= most; n++) {
+		for (const by of [n, -n]) {
+			const d = difference(by, least);
+			if (d < least) [least, best] = [d, by];
+		}
+		if (least < 0.05) break;
+	}
+	// Some rows change on their own, such as a spinner; a wrong shift fits nowhere.
+	return least < Math.max(3, still / 4) ? best : undefined;
+}
+
+/** What Tern shows where the chat is, as rows of brightness, with where an embed was then. Undefined when that cannot be read now. */
+function readStrip() {
+	const { name, spot } = [...embeds.values()].find((e) => e.spot) ?? {};
+	if (!spot) return undefined;
+	const { bounds, whole } = spot;
+	// Above the input box and other bars over the whole width.
+	const bottom = Math.min(bounds.bottom, ...spot.covers.filter((c) => c.width > bounds.width * 0.9 && c.top > bounds.top).map((c) => c.top));
+	const top = Math.ceil(bounds.top);
+	const rows = Math.floor(bottom) - top;
+	if (rows < 80) return undefined;
+	const scale = canvas.width / canvas.clientWidth;
+	if (copy.height !== rows) copy.height = rows;
+	for (let n = 0; n < STRIPS; n++) copied.drawImage(canvas, (whole.left + (n * (whole.width - STRIP)) / STRIPS) * scale, top * scale, STRIP * scale, rows * scale, n * COLUMNS, 0, COLUMNS, rows);
+	const pixels = copied.getImageData(0, 0, copy.width, rows).data;
+	const light = new Int16Array(copy.width * rows);
+	for (let n = 0; n < light.length; n++) light[n] = pixels[n * 4] + pixels[n * 4 + 1] + pixels[n * 4 + 2];
+	// Blank when Tern's callback drew nothing in this frame.
+	return light.some(Boolean) ? { name, at: whole.top + scrolled, top, left: whole.left, rows, light } : undefined;
+}
+
+/** After Tern drew: moves the frames as far as the chat moved. */
+function followScroll() {
+	if (performance.now() > watchedUntil) return;
+	const now = readStrip();
+	if (!now) return;
+	const last = lastStrip;
+	lastStrip = now;
+	if (!last || last.left !== now.left) return;
+	const spot = embeds.get(last.name ?? "")?.spot;
+	// The part of the page both show.
+	const top = Math.max(now.top, last.top);
+	const rows = Math.min(now.top + now.rows, last.top + last.rows) - top;
+	const width = STRIPS * COLUMNS;
+	const by = spot && shiftOf(now.light.subarray((top - now.top) * width), last.light.subarray((top - last.top) * width), rows);
+	const before = scrolled;
+	if (by !== undefined && spot) {
+		scrolled = last.at + by - spot.whole.top;
+		now.name = last.name;
+		now.at = last.at + by;
+	}
+	if (by !== undefined && scrolled === before) return;
+	movedAt = performance.now();
+	watchScroll();
+	// A jump to another part of the chat: out of sight until the mirror says where everything is.
+	if (by === undefined) {
+		lost = true;
+		layer.classList.add("lost");
+	}
+	clearTimeout(stillTimer);
+	stillTimer = setTimeout(findEmbeds, STILL_MS + 50, true);
+	showEmbeds();
+}
+
+// Tern draws in its animation frame callback, and the canvas can be read until that frame is shown.
+const animationFrame = window.requestAnimationFrame;
+window.requestAnimationFrame = (callback) =>
+	animationFrame((time) => {
+		callback(time);
+		if (embeds.size) followScroll();
+	});
+
+/** `box` without `holes`, as rectangles. @param {DOMRect} box @param {DOMRect[]} holes */
+function cut(box, holes) {
+	let parts = [box];
+	for (const h of holes) {
+		parts = parts.flatMap((p) => {
+			const o = overlap(p, h);
+			if (!o.width || !o.height) return [p];
+			return [
+				new DOMRect(p.left, p.top, p.width, o.top - p.top),
+				new DOMRect(p.left, o.bottom, p.width, p.bottom - o.bottom),
+				new DOMRect(p.left, o.top, o.left - p.left, o.height),
+				new DOMRect(o.right, o.top, p.right - o.right, o.height),
+			].filter((r) => r.width > 0 && r.height > 0);
+		});
+	}
+	return parts;
+}
+
+new MutationObserver(() => findEmbeds()).observe(stage, { subtree: true, childList: true, attributes: true, attributeFilter: ["style", "aria-label"] });
+window.addEventListener("resize", () => findEmbeds());
+
+/** A message from a frame: one of our pages (media/embed/). @param {Embed} embed @param {any} m */
+function fromEmbed(embed, m) {
+	if (m?.omp === "leave") {
+		canvas.focus();
+		focus();
+	} else if (m?.omp === "wheel") {
+		const at = embed.frame.getBoundingClientRect();
+		canvas.dispatchEvent(new WheelEvent("wheel", { deltaX: Number(m.dx) || 0, deltaY: Number(m.dy) || 0, deltaMode: Number(m.mode) || 0, shiftKey: m.shift === true, clientX: at.left + (Number(m.x) || 0), clientY: at.top + (Number(m.y) || 0), bubbles: true, cancelable: true }));
+	} else if (m?.omp === "media" && embed.media) {
+		const starts = m.state === "playing" && !embed.playing;
+		embed.playing = m.state === "playing";
+		embed.t = m.state === "ended" ? 0 : Number(m.t) || 0;
+		if (starts) for (const other of embeds.values()) if (other !== embed && other.playing) pause(other);
+		if (starts || embed === docked) showEmbeds();
+	}
+}
+
+/** The web page at a point that has not got the keyboard. @param {MouseEvent} e */
+const chatPageAt = (e) =>
+	e.target instanceof HTMLIFrameElement
+		? undefined
+		: [...embeds.values()].find((embed) => embed.chat && embed.at && [embed.at.box, ...embed.at.holes].every((r, n) => (e.clientX >= r.left && e.clientX < r.right && e.clientY >= r.top && e.clientY < r.bottom) === (n === 0)));
+for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) {
+	window.addEventListener(
+		type,
+		(event) => {
+			const e = /** @type {MouseEvent} */ (event);
+			const embed = chatPageAt(e);
+			if (!embed) return;
+			e.preventDefault();
+			e.stopImmediatePropagation();
+			if (type !== "click") return;
+			embed.chat = false;
+			embed.frame.className = "";
+			embed.frame.focus();
+		},
+		true,
+	);
+}
+// The chat has the keyboard again.
+window.addEventListener("focus", () => {
+	for (const embed of embeds.values()) if (!/^file:/i.test(embed.url)) embed.chat = true;
+	showEmbeds();
+});
+
 const SLOW_MS = 8000;
 
 /** Logs how far a page got that has not drawn after 8 s. Returns what tells it the next step, and the end with none. */
@@ -296,6 +690,10 @@ async function start(m) {
 }
 
 window.addEventListener("message", (e) => {
+	// Only the host may feed omp's output or load a renderer. A page in a frame can send messages too.
+	const embed = [...embeds.values()].find((x) => x.frame.contentWindow === e.source);
+	if (embed) return fromEmbed(embed, e.data);
+	if (e.origin !== window.origin) return;
 	const m = e.data;
 	switch (m?.type) {
 		case "start":
@@ -304,6 +702,12 @@ window.addEventListener("message", (e) => {
 		case "output":
 			if (surface) surface.feedRaw(m.data);
 			else early?.push(m.data);
+			break;
+		case "embeds":
+			for (const [name, url] of m.addresses) addresses.set(name, url);
+			break;
+		case "embedServed":
+			embedServed(m);
 			break;
 		case "theme":
 			surface?.setTheme(m.theme);

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.18.0
+
+- Replies in a Tern session can show local files: video and sound with a player, HTML pages that run, and two pictures or two videos under a slider or side by side. Ask omp to show you a clip at 1:23, or to compare two thumbnails. A clip can open at a moment or play only a part.
+- A video or sound file that plays moves to the corner of the tab when you scroll away, and back when you return.
+- Web pages that omp embeds in a reply show in a Tern session. Until now the box said "Loading…" for good.
+- Videos with AAC sound, which VS Code cannot play, get their sound converted when ffmpeg is installed.
+
 ## 0.17.1
 
 - After an update, windows you have not reloaded yet keep their Tern version. In 0.17.0 the first Tern session in an updated window removed the old version at once, so the next Tern tab in another window failed to draw. The old version, about 120 MB, now goes 14 days after the update.

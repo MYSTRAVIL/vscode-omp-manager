@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as vscode from "vscode";
+import { EmbedNames, type EmbedTheme, EmbedServer } from "./embeds";
 import type { SessionHost } from "./hosts";
 import type { Pty, PtyOptions } from "./pty";
 import { restartGpuProcess } from "./gpuProcess";
@@ -28,8 +29,8 @@ const UNSEEN_ROWS = 40;
 // nobody acknowledged; its plain text interface does not.
 const UNSEEN_OUTPUT_MAX = 4 * 1024 * 1024;
 
-/** Environment that makes omp draw for Tern, added over the session's own. */
-export const TERN_ENV: Readonly<Record<string, string>> = { TERM_PROGRAM: "tern", TERM_PROGRAM_VERSION: TERN_VERSION, COLORTERM: "truecolor" };
+/** Environment that makes omp draw for Tern, added over the session's own. The last one has the hook tell the agent what an `<iframe>` can show here. */
+export const TERN_ENV: Readonly<Record<string, string>> = { TERM_PROGRAM: "tern", TERM_PROGRAM_VERSION: TERN_VERSION, COLORTERM: "truecolor", OMP_MANAGER_EMBEDS: "1" };
 
 // omp settings for Tern sessions only, passed as a `--config` overlay after the user's arguments.
 // With `tui.mouse` on, omp keeps mouse tracking for its native interface too. Tern 1.0 scrolls that
@@ -176,6 +177,23 @@ function themeKind(): "dark" | "light" {
 	return kind === vscode.ColorThemeKind.Light || kind === vscode.ColorThemeKind.HighContrastLight ? "light" : "dark";
 }
 
+let embeds: EmbedServer | undefined;
+
+/** The server for local files in embeds, one per window. It listens from the first embed on. */
+function embedServer(ctx: vscode.ExtensionContext, log: vscode.LogOutputChannel): EmbedServer {
+	if (!embeds) {
+		embeds = new EmbedServer(
+			ctx.asAbsolutePath("media/embed"),
+			path.join(os.tmpdir(), "omp-manager-embeds"),
+			(text) => log.info(`[embeds] ${text}`),
+			// In a remote window VS Code forwards the port.
+			async (base) => (await vscode.env.asExternalUri(vscode.Uri.parse(base))).toString(true),
+		);
+		ctx.subscriptions.push(embeds);
+	}
+	return embeds;
+}
+
 let assets: Promise<string> | undefined;
 
 /** The folder with the pinned Tern assets, downloading them once per window when needed. */
@@ -263,6 +281,8 @@ export class TernHost implements SessionHost, vscode.Disposable {
 	private titleRest = "";
 	private queryRest = "";
 	private readonly modes = new TerminalModes();
+	/** The embeds in omp's output, for the page to put frames on. */
+	private readonly embedNames = new EmbedNames();
 	/** omp wants focus reports. */
 	private focusReports = false;
 	/** The page has the keyboard focus; undefined until it says so. */
@@ -345,12 +365,27 @@ export class TernHost implements SessionHost, vscode.Disposable {
 <html lang="en" data-load="${this.loads}">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src ${csp} 'wasm-unsafe-eval'; connect-src ${csp} https://raw.githubusercontent.com; style-src ${csp} 'unsafe-inline'; img-src ${csp} data: blob:; font-src ${csp} data:;">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src ${csp} 'wasm-unsafe-eval'; connect-src ${csp} https://raw.githubusercontent.com; style-src ${csp} 'unsafe-inline'; img-src ${csp} data: blob:; font-src ${csp} data:; frame-src http: https:;">
 <style>
 html { scrollbar-color: auto; }
 html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: var(--vscode-editor-background); }
 #stage { position: fixed; inset: 0; }
 canvas { display: block; width: 100%; height: 100%; outline: none; }
+/* Frames of embeds, placed by tern.js over the boxes Tern draws for them. */
+#embeds { position: fixed; inset: 0; overflow: clip; pointer-events: none; }
+#embeds iframe { position: absolute; border: 0; border-radius: 8px; background: var(--vscode-editor-background); pointer-events: auto; }
+#embeds iframe.chat { pointer-events: none; }
+#embeds iframe.gone { display: none; }
+#embeds.lost iframe:not(.docked) { visibility: hidden; }
+#embeds iframe.docked { left: auto !important; top: 38px !important; right: 12px; box-sizing: border-box; width: min(400px, 60vw) !important; height: auto !important; aspect-ratio: 16 / 9; border-radius: 0; border: 1px solid var(--vscode-editorWidget-border, transparent); border-top: 0; }
+#embeds iframe.docked.sound { aspect-ratio: auto; height: 72px !important; }
+#dock { position: fixed; top: 12px; right: 12px; box-sizing: border-box; width: min(400px, 60vw); height: 26px; display: flex; align-items: center; gap: 8px; padding: 0 4px 0 8px;
+	font-family: var(--vscode-font-family); font-size: var(--vscode-font-size); color: var(--vscode-editorWidget-foreground); background: var(--vscode-editorWidget-background); border: 1px solid var(--vscode-editorWidget-border, transparent); }
+#dock[hidden] { display: none; }
+#dock span { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#dock button { font: inherit; padding: 0 6px; border: 0; border-radius: 4px; color: inherit; background: transparent; cursor: pointer; }
+#dock button:hover { background: var(--vscode-toolbar-hoverBackground); }
+#dock button:focus-visible { outline: 1px solid var(--vscode-focusBorder); }
 #status { position: fixed; inset: 0; display: none; place-content: center; justify-items: center; gap: 12px; padding: 24px; text-align: center;
 	font-family: var(--vscode-font-family); font-size: var(--vscode-font-size); color: var(--vscode-descriptionForeground); white-space: pre-line; }
 #status.shown { display: grid; }
@@ -370,6 +405,8 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 </head>
 <body>
 <div id="stage"><canvas id="tern" tabindex="0"></canvas></div>
+<div id="embeds"></div>
+<div id="dock" hidden><span></span><button type="button" title="Stop and close" aria-label="Stop and close">✕</button></div>
 <div id="status" role="status"><div class="message"></div><div class="actions"><button type="button" class="restart">Restart VS Code's Graphics</button><button type="button" class="reopen">Reopen in VS Code Terminal</button></div></div>
 <script type="module" src="${script}"></script>
 </body>
@@ -402,6 +439,7 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 				// ("Developer: Reload Webviews" gives a new page too) starts from omp's modes; what no page got is no
 				// use to it, since omp sends its whole interface again to a Tern that does not know it.
 				this.remounting = this.proc !== undefined && (this.shown || this.missed);
+				this.post({ type: "embeds", addresses: this.embedNames.all() });
 				this.shown = true;
 				if (!this.remounting) this.flush();
 				else {
@@ -442,6 +480,9 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 				this.focused = m.focused === true;
 				this.reportFocus();
 				break;
+			case "embed":
+				void this.embed(m.id, String(m.url), (m.theme ?? {}) as EmbedTheme);
+				break;
 			case "openUrl":
 				if (typeof m.url === "string") void this.openLink(m.url);
 				break;
@@ -458,6 +499,16 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 			case "log":
 				this.log.info(`[${this.launch.label}] ${String(m.text)}`);
 				break;
+		}
+	}
+
+	/** Gives the page an address for a local file a reply embeds. */
+	private async embed(id: unknown, url: string, theme: EmbedTheme): Promise<void> {
+		try {
+			const embed = await embedServer(this.ctx, this.log).open(url, this.launch.cwd ?? os.homedir(), theme);
+			this.post({ type: "embedServed", id, ...embed });
+		} catch (err) {
+			this.log.error(`[${this.launch.label}] cannot show ${url}: ${err}`);
 		}
 	}
 
@@ -603,9 +654,10 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 		clearTimeout(this.outTimer);
 		this.outTimer = undefined;
 		if (!this.outbox || !this.shown) return;
-		const data = this.encoder.encode(this.outbox);
-		this.outbox = "";
-		this.post({ type: "output", data });
+		const { text, rest, added } = this.embedNames.read(this.outbox, this.procExited);
+		this.outbox = rest;
+		if (added.length) this.post({ type: "embeds", addresses: added });
+		if (text) this.post({ type: "output", data: this.encoder.encode(text) });
 	}
 
 	private onExit(exitCode: number): void {
@@ -664,7 +716,7 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 				uri = vscode.Uri.parse(url);
 				const m = /^L?(\d+)(?:[:,C](\d+))?(?:-L?\d+(?:C\d+)?)?$/i.exec(uri.fragment);
 				if (m) [line, column] = [Number(m[1]), m[2] ? Number(m[2]) : undefined];
-				uri = uri.with({ fragment: "" });
+				uri = uri.with({ fragment: "", query: "" });
 			} else {
 				const loc = splitLocation(url);
 				const file = this.findFile(loc.file);

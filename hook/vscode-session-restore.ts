@@ -149,6 +149,18 @@ function safely(fn: () => void): void {
 	}
 }
 
+// What an `<iframe>` in a reply can show in a Tern tab of omp-manager, beyond what omp tells the agent.
+const EMBEDS = `# Embeds in this chat
+An \`<iframe src="…" title="…"></iframe>\` alone on its line also shows local files. The path is relative to the working directory, with spaces as they are. All of these need \`<iframe>\`; \`<img>\` shows only a plain picture:
+- Video and audio play: \`<iframe src="out/my clip.mp4" title="…"></iframe>\`, or \`voice.mp3\`. \`#t=83\` or \`#t=1:23\` after the name opens at that moment, \`#t=83,95\` plays only that part. Pointing out moments in a video? One embed per moment.
+- Two pictures or two videos under a slider: \`<iframe src="before.png?vs=after.png" title="…"></iframe>\`.
+- HTML files run their scripts. They have no storage and cannot fetch other local files: put the data into the page.
+Embed a file the user should see or hear now; otherwise name its path.`;
+
+interface AgentStart {
+	systemPrompt?: string[];
+}
+
 export default function (pi: OmpExtensionApi): void {
 	// First, so the core's state is current inside this file's own handlers.
 	const core = startSessionCore(pi);
@@ -158,4 +170,10 @@ export default function (pi: OmpExtensionApi): void {
 	// subscribes, this file's own session_start, which omp still sends it, writes that state.
 	pi.on("session_start", () => safely(() => write(core.state())));
 	pi.on("session_shutdown", () => safely(() => forget(core.state())));
+	// Only the tab's own session: a subagent, or an omp that a tool starts, has no tab to show anything in.
+	pi.on("before_agent_start", (event) => {
+		const prompt = (event as AgentStart).systemPrompt;
+		if (process.env.OMP_MANAGER_EMBEDS !== "1" || !core.state()?.terminal || !prompt || prompt.includes(EMBEDS)) return undefined;
+		return { systemPrompt: [...prompt, EMBEDS] };
+	});
 }

@@ -120,6 +120,20 @@ test("reads the exit from the file the session moved to", () => {
 	assert.equal(record(), undefined);
 });
 
+test("the agent learns about embeds once, and only in a Tern tab's own session", (t) => {
+	t.after(() => delete process.env.OMP_MANAGER_EMBEDS);
+	const start = (systemPrompt: string[]) => (emit("before_agent_start", { systemPrompt })[0] as { systemPrompt: string[] } | undefined)?.systemPrompt;
+	publish(session());
+	assert.equal(start(["base"]), undefined, "a VS Code terminal");
+	process.env.OMP_MANAGER_EMBEDS = "1";
+	const prompt = start(["base"]);
+	assert.equal(prompt?.[0], "base");
+	assert.match(prompt?.[1] ?? "", /<iframe/);
+	assert.equal(start(prompt ?? []), undefined, "the global copy of this hook added it already");
+	publish(session({ subagent: true, terminal: undefined }));
+	assert.equal(start(["base"]), undefined, "a subagent");
+});
+
 test("never throws into omp, even when the record cannot be written", () => {
 	// A directory where the map file should go makes the rename fail.
 	fs.mkdirSync(mapFile, { recursive: true });
