@@ -27,6 +27,28 @@ export const TERN_ASSETS: readonly TernAsset[] = [
 	{ name: "stencil_tern_web_bg.wasm", size: 123_243_835, sha256: "c5c6b38d5d66523ccd3f92529f7f9b5c07c584594875c781a72777dd235ee78d" },
 ];
 
+/**
+ * What this build answers omp's `hello` with, captured from it: the interface parts it draws. Taken when this
+ * machine has not kept an answer of its own yet (`src/tern.ts`). Capture it again for a new version.
+ */
+export const TERN_HELLO = JSON.stringify({
+	r: "hello",
+	v: 1,
+	term: "tern",
+	ver: "0.1.0",
+	kinds: (
+		"col row card section rule spacer text md code diff ansi math image media web kv stats table tree json badge kbd icon spinner shimmer elapsed " +
+		"progress rate list item tabs editor input button status seg overlay toast rows picker prefs tool checklist agent chart meter block effort " +
+		"select switch slider field otp buttons avatar avatars breadcrumb pager empty skeleton calendar date menu menubar nav split scroll carousel " +
+		"message attachment trace stacktrace shell suggestions questions doc el"
+	).split(" "),
+	features: (
+		"blobs settle adopt dock reduce-motion aside scroll styles flow font pace tray annotate window jobs inline hold hibernate links picker-tap"
+	).split(" "),
+	apc: 65536,
+	credits: 2,
+});
+
 export type AssetState = "ok" | "missing" | "corrupt";
 
 async function sha256(file: string): Promise<string> {

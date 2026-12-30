@@ -6,7 +6,7 @@ import { EmbedNames, type EmbedTheme, EmbedServer } from "./embeds";
 import type { SessionHost } from "./hosts";
 import type { Pty, PtyOptions } from "./pty";
 import { restartGpuProcess } from "./gpuProcess";
-import { checkAsset, ensureTernAssets, removeOldVersions, TERN_ASSETS, TERN_VERSION } from "./ternAssets";
+import { checkAsset, ensureTernAssets, removeOldVersions, TERN_ASSETS, TERN_HELLO, TERN_VERSION } from "./ternAssets";
 import { parseChords } from "./ternKeys";
 import { TerminalModes } from "./ternModes";
 
@@ -98,19 +98,20 @@ const LOST_MESSAGE = '\x1b_tsp;e;{"ev":"error","msg":"the page was loaded again"
 
 // ConPTY starts by asking the terminal what it is (`CSI c`) and holds omp's first output back for 3 s
 // when nothing answers; an embedded Tern drops this answer too. The reply is the one VS Code's own
-// terminal gives. omp's later `CSI c` stay unanswered: omp takes that answer to mean that Tern's
-// `hello`, which comes from the page, is not coming.
+// terminal gives. omp's later `CSI c` stay unanswered: omp takes that answer to mean that no `hello` is
+// coming.
 const CONPTY_START = "\x1b[c\x1b[?1004h\x1b[?9001h";
 const CONPTY_REPLY = "\x1b[?1;2c";
 
-/** Whether `text` asks for the kitty keyboard flags, and the tail to prepend to the next chunk. */
-export function findKeyboardQuery(text: string): { found: boolean; rest: string } {
-	return { found: text.includes(KEYBOARD_QUERY), rest: text.slice(1 - KEYBOARD_QUERY.length) };
+/** Whether `text` has `query`, and the tail to prepend to the next chunk. */
+export function findQuery(text: string, query: string): { found: boolean; rest: string } {
+	return { found: text.includes(query), rest: text.slice(1 - query.length) };
 }
 
 // omp asks a Tern terminal what it can draw (TSP `hello`) and changes to plain text for the whole session when
-// no answer comes within a second. When omp runs before the page does, the host gives the answer this Tern
-// version gave last time.
+// no answer comes within a second. A page that still mounts, or that a busy PC slows down, takes longer (12 such
+// sessions from 2026-12-27 to 2026-12-30). So the host always answers at once, with what this Tern version
+// answered last. omp ignores the page's own answer after that.
 const HELLO_QUERY = '"q":"hello"';
 const HELLO_KEY = "tern.hello";
 
@@ -273,13 +274,14 @@ export class TernHost implements SessionHost, vscode.Disposable {
 	private missed = false;
 	/** This session's `hello` reply is stored. */
 	private helloStored = false;
-	/** omp asked `hello` before a page could answer. */
-	private helloAsked = false;
 	private pageTimer: NodeJS.Timeout | undefined;
 	private outbox = "";
 	private outTimer: NodeJS.Timeout | undefined;
 	private titleRest = "";
-	private queryRest = "";
+	private keyboardRest = "";
+	private helloRest = "";
+	/** The width omp has. */
+	private cols = UNSEEN_COLS;
 	private readonly modes = new TerminalModes();
 	/** The embeds in omp's output, for the page to put frames on. */
 	private readonly embedNames = new EmbedNames();
@@ -547,6 +549,7 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 	/** Starts omp at the grid size Tern reports first, and resizes it after. */
 	private resize(cols: number, rows: number): void {
 		if (!(cols > 0 && rows > 0)) return;
+		this.cols = cols;
 		if (!this.proc) this.startOmp(cols, rows);
 		else if (!this.procExited) this.proc.resize(cols, rows);
 	}
@@ -613,13 +616,11 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 		void this.ctx.globalState.update(HELLO_KEY, { version: TERN_VERSION, reply });
 	}
 
-	/** Answers omp's `hello` for a page that has not drawn yet. */
+	/** Answers omp's `hello` for the page. */
 	private answerHello(): void {
-		if (this.helloAsked || !this.outbox.includes(HELLO_QUERY)) return;
-		this.helloAsked = true;
-		const known = this.ctx.globalState.get<{ version: string; reply: string }>(HELLO_KEY);
-		if (known?.version === TERN_VERSION) this.proc?.write(helloReply(known.reply, UNSEEN_COLS, themeKind() === "dark"));
-		else this.log.warn(`[${this.launch.label}] no answer of Tern ${TERN_VERSION} is known yet, so this omp shows its plain text interface`);
+		const kept = this.ctx.globalState.get<{ version: string; reply: string }>(HELLO_KEY);
+		const reply = kept?.version === TERN_VERSION ? kept.reply : TERN_HELLO;
+		this.proc?.write(helloReply(reply, this.cols, themeKind() === "dark"));
 	}
 
 	private output(data: string): void {
@@ -628,9 +629,12 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 		const title = titles.at(-1);
 		if (title !== undefined) this.panel.title = title.trim() || "omp";
 		if (data.includes(CONPTY_START)) this.proc?.write(CONPTY_REPLY);
-		const query = findKeyboardQuery(this.queryRest + data);
-		this.queryRest = query.rest;
-		if (query.found && !this.procExited) this.proc?.write(KEYBOARD_REPLY);
+		const keyboard = findQuery(this.keyboardRest + data, KEYBOARD_QUERY);
+		this.keyboardRest = keyboard.rest;
+		if (keyboard.found && !this.procExited) this.proc?.write(KEYBOARD_REPLY);
+		const hello = findQuery(this.helloRest + data, HELLO_QUERY);
+		this.helloRest = hello.rest;
+		if (hello.found && !this.procExited) this.answerHello();
 		const focusReports = this.modes.track(data).get(FOCUS_MODE);
 		if (focusReports !== undefined) {
 			this.focusReports = focusReports;
@@ -643,7 +647,6 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 			this.outTimer ??= setTimeout(() => this.flush(), OUTPUT_BATCH_MS);
 			return;
 		}
-		this.answerHello();
 		if (this.outbox.length > UNSEEN_OUTPUT_MAX) {
 			this.missed = true;
 			this.outbox = "";

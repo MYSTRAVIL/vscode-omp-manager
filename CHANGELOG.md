@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.18.1
+
+- A Tern session no longer opens in omp's plain terminal look when the PC is busy. omp waits one second for Tern to answer before it draws, and a slow tab missed that. In a tab from an older version that still looks like a terminal, `/restart` brings Tern's interface back.
+
 ## 0.18.0
 
 - Replies in a Tern session can show local files: video and sound with a player, HTML pages that run, and two pictures or two videos under a slider or side by side. Ask omp to show you a clip at 1:23, or to compare two thumbnails. A clip can open at a moment or play only a part.

@@ -7,8 +7,8 @@ import { test } from "node:test";
 import { mergeEnv } from "../src/config";
 import { drawsWithoutGpu, findGpuProcess, parsePs } from "../src/gpuProcess";
 import * as vscode from "vscode";
-import { findKeyboardQuery, parseTitles, pasteLineBreaks, splitLocation, ternChat, TernHost } from "../src/tern";
-import { checkAsset, olderVersion, removeOldVersions, TERN_VERSION } from "../src/ternAssets";
+import { findQuery, parseTitles, pasteLineBreaks, splitLocation, ternChat, TernHost } from "../src/tern";
+import { checkAsset, olderVersion, removeOldVersions, TERN_HELLO, TERN_VERSION } from "../src/ternAssets";
 import { TerminalModes } from "../src/ternModes";
 
 test("window titles come from OSC 0 and 2 with either terminator, the last one wins", () => {
@@ -25,13 +25,14 @@ test("a title cut off at the end of a chunk is completed by the next one", () =>
 	assert.equal(second.rest, "");
 });
 
-test("omp's kitty keyboard query is found once, also when a chunk ends inside it", () => {
-	const whole = findKeyboardQuery("\x1b[?2004h\x1b[?u");
+test("a query of omp is found once, also when a chunk ends inside it", () => {
+	const find = (text: string) => findQuery(text, "\x1b[?u");
+	const whole = find("\x1b[?2004h\x1b[?u");
 	assert.equal(whole.found, true);
-	assert.equal(findKeyboardQuery(`${whole.rest}\x1b[c`).found, false, "answered already");
-	const first = findKeyboardQuery("\x1b[?2004h\x1b[?");
+	assert.equal(find(`${whole.rest}\x1b[c`).found, false, "answered already");
+	const first = find("\x1b[?2004h\x1b[?");
 	assert.equal(first.found, false);
-	assert.equal(findKeyboardQuery(`${first.rest}u\x1b[c`).found, true);
+	assert.equal(find(`${first.rest}u\x1b[c`).found, true);
 });
 
 test("focus reporting follows omp's last request, also in a list of modes or cut off by a chunk", () => {
@@ -192,13 +193,30 @@ test("output past the limit is dropped for a page that never drew, and omp then 
 	assert.match(tern.writes.at(-1) ?? "", /"ev":"error"/);
 });
 
-test("a hello kept from another Tern version does not answer omp", (t) => {
+test("without an answer kept from this Tern version, omp gets the one that ships with it", (t) => {
 	t.mock.timers.enable({ apis: ["setTimeout"] });
 	const tern = fakeTern({ version: "1.0.2", reply: HELLO });
 	t.after(() => tern.host.dispose());
 	t.mock.timers.tick(10_000);
 	tern.print(QUERY);
-	assert.deepEqual(tern.writes, []);
+	const [body] = tern.writes.map((w) => JSON.parse(w.slice("\x1b_tsp;r;".length, -2)));
+	assert.deepEqual(body, { ...JSON.parse(TERN_HELLO), cols: 120, dark: true });
+});
+
+test("omp gets its hello at once while Tern still mounts, and again when it restarts in the tab", (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const tern = fakeTern({ version: TERN_VERSION, reply: HELLO });
+	t.after(() => tern.host.dispose());
+	tern.page({ type: "mounting" });
+	t.mock.timers.tick(10_000);
+	tern.print(QUERY);
+	assert.equal(tern.writes.length, 1, "mounting, not mounted");
+	tern.page({ type: "resize", cols: 90, rows: 30 });
+	tern.page({ type: "mounted" });
+	tern.print("x");
+	assert.equal(tern.writes.length, 1);
+	tern.print(QUERY);
+	assert.deepEqual(tern.writes.slice(1), [`\x1b_tsp;r;${HELLO.replace("200", "90")}\x1b\\`]);
 });
 
 test("a page that draws in time starts omp at its size, and its hello is kept for this Tern version", (t) => {
@@ -208,7 +226,7 @@ test("a page that draws in time starts omp at its size, and its hello is kept fo
 	tern.page({ type: "mounting" });
 	tern.page({ type: "resize", cols: 90, rows: 30 });
 	tern.print(QUERY);
-	assert.deepEqual(tern.writes, [], "the page answers");
+	assert.equal(tern.writes.length, 1, "the host answers, however long the page takes");
 	tern.page({ type: "input", data: new TextEncoder().encode(`\x1b_tsp;r;${HELLO}\x1b\\`) });
 	assert.deepEqual(tern.state.get("tern.hello"), { version: TERN_VERSION, reply: HELLO });
 	t.mock.timers.tick(20_000);
