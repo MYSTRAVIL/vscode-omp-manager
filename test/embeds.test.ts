@@ -6,7 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
-import { conversion, EmbedNames, EmbedServer, parseEmbedUrl, trimCache } from "../src/embeds";
+import { boxOf, conversion, EmbedNames, EmbedServer, MarkdownPictures, parseEmbedUrl, trimCache } from "../src/embeds";
 
 const PARTS = path.join(__dirname, "..", "..", "media", "embed");
 
@@ -222,6 +222,82 @@ test("an embed in a message that arrives in pieces is found once it is whole, an
 		assert.equal(names.all().length, 1, `cut at ${at}`);
 	}
 	assert.equal(new EmbedNames().read("\x1b_tsp;f;{", true).text, "\x1b_tsp;f;{", "omp ended");
+});
+
+test("a video's box has the video's shape, is never wider than a reading column, and leaves room for the buttons", () => {
+	assert.deepEqual(boxOf({ width: 1920, height: 1080 }), { width: 720, height: 405 });
+	assert.deepEqual(boxOf({ width: 1080, height: 1920 }), { width: 304, height: 540 });
+	assert.deepEqual(boxOf({ width: 480, height: 270 }), { width: 480, height: 270 }, "not blown up");
+	assert.deepEqual(boxOf({ width: 160, height: 120 }), { width: 320, height: 240 });
+	assert.deepEqual(boxOf({ width: 1080, height: 1920 }, true), { width: 400, height: 579 }, "with the bar of a comparison");
+});
+
+test("a video is measured as it shows, and one that cannot be measured gets the usual shape", { skip: !hasFfmpeg() }, async (t) => {
+	const { server, url, cwd } = setup(t, { "work/broken.mp4": "not a video", "work/page.html": "x" });
+	const ff = (...args: string[]) => execFileSync("ffmpeg", ["-v", "error", ...args], { windowsHide: true, cwd });
+	ff("-f", "lavfi", "-i", "testsrc=d=1:s=640x360", "-c:v", "libx264", "wide clip.mp4");
+	ff("-display_rotation", "90", "-i", "wide clip.mp4", "-c", "copy", "turned.mp4");
+	ff("-i", "wide clip.mp4", "-frames:v", "1", "a.png");
+	assert.deepEqual(await server.box(`${url("work/wide clip.mp4")}#t=3`, cwd), { width: 640, height: 360 });
+	assert.deepEqual(await server.box(url("work/turned.mp4"), cwd), { width: 304, height: 540 });
+	assert.deepEqual(await server.box(`${url("work/a.png")}?vs=b.png`, cwd), { width: 640, height: 399 });
+	assert.deepEqual(await server.box(url("work/broken.mp4"), cwd), { width: 720, height: 405 });
+	assert.equal(await server.box(url("work/gone.mp4"), cwd), undefined);
+});
+
+test("only videos and comparisons are measured, each once, and their box goes to Tern", () => {
+	const names = new EmbedNames();
+	const clip = "file:///C:/a/clip.mp4#t=3";
+	const data = message({ url: clip }, { url: clip }, { url: "file:///a.png?vs=b.png" }, { url: "file:///page.html" }, { url: "file:///v.mp3" }, { url: "https://x.example/a.mp4" });
+	assert.deepEqual(names.unmeasured(data), [clip, "file:///a.png?vs=b.png"]);
+	names.measured(clip, { width: 304, height: 540 });
+	names.measured("file:///a.png?vs=b.png", undefined);
+	assert.deepEqual(names.unmeasured(data), []);
+	const boxes = nodes(names.read(data).text) as { w?: string; h?: string }[];
+	assert.deepEqual(boxes.slice(0, 4).map((b) => [b.w, b.h]), [["304px", "540px"], ["304px", "540px"], [undefined, undefined], [undefined, undefined]]);
+});
+
+/** What Tern has as the text of a Markdown node after these pieces of a reply. */
+function markdown(...pieces: string[]): string {
+	const pictures = new MarkdownPictures((src) => (/^(a|b c)\.png$/.test(src) ? `http://x/${src[0]}` : undefined));
+	const frame = (op: unknown) => pictures.read(`\x1b_tsp;f;${JSON.stringify({ ops: [op] })}\x1b\\`);
+	const first = frame(["add", "main", { id: "t0", k: "md", p: { stream: true, text: pieces[0] } }]);
+	const rest = pieces.slice(1).map((p) => JSON.parse(/\{.*\}/s.exec(frame(["text", "t0", "append", p]))![0]).ops[0][3]);
+	return JSON.parse(/\{.*\}/s.exec(first)![0]).ops[0][2].p.text + rest.join("");
+}
+
+test("a local picture in the Markdown of a reply gets an address Tern can fetch, and code stays as written", () => {
+	const reply = [
+		":::column One", '<img src="a.png" alt="A" width="330px">', ":::", "", "| ![A](a.png) | <img width=80 src='b c.png'> |", "", "![B](<b c.png>) and ![gone](gone.png)",
+		"", "```html", '<img src="a.png">', "```", "", 'Inline `<img src="a.png">` and ``![x](a.png) ` `` then ![A](a.png)', "", "~~~", "```", "![A](a.png)", "~~~", '<img src="a.png">',
+	].join("\n");
+	const shown = [
+		":::column One", '<img src="http://x/a" alt="A" width="330px">', ":::", "", '| ![A](http://x/a) | <img width=80 src="http://x/b"> |', "", "![B](http://x/b) and ![gone](gone.png)",
+		"", "```html", '<img src="a.png">', "```", "", 'Inline `<img src="a.png">` and ``![x](a.png) ` `` then ![A](http://x/a)', "", "~~~", "```", "![A](a.png)", "~~~", '<img src="http://x/a">',
+	].join("\n");
+	assert.equal(markdown(reply), shown);
+	// omp sends a tag whole, but code marks can come in pieces.
+	for (const cut of [/(?<=``)(?=`html)/, /(?<=html)/, /(?<=Inline `)/, /(?<=\n)/]) assert.equal(markdown(...reply.split(cut)), shown, String(cut));
+});
+
+test("only Markdown changes: the same words in a code view stay", () => {
+	const pictures = new MarkdownPictures(() => "http://x/a");
+	const code = `\x1b_tsp;f;${JSON.stringify({ ops: [["add", "main", { id: "c", k: "code", p: { text: '<img src="a.png">' } }], ["text", "c", "append", '<img src="a.png">'], ["set", "c", { text: '<img src="a.png">' }]] })}\x1b\\`;
+	assert.equal(pictures.read(code), code);
+});
+
+test("a picture keeps its address until its file changes, and only pictures on this computer get one", async (t) => {
+	const { dir, server, url, cwd } = setup(t, { "other/a 1.png": "one", "work/notes.txt": "x" });
+	assert.equal(server.picture("../other/a 1.png", cwd), undefined, "no server yet");
+	await server.ready();
+	const first = server.picture("../other/a 1.png", cwd)!;
+	assert.equal(await (await fetch(first)).text(), "one");
+	for (const same of ["../other/a%201.png", path.join(dir, "other", "a 1.png"), url("other/a 1.png")]) assert.equal(server.picture(same, cwd), first, same);
+	fs.writeFileSync(path.join(dir, "other", "a 1.png"), "second");
+	const second = server.picture("../other/a 1.png", cwd)!;
+	assert.notEqual(second, first);
+	assert.equal(await (await fetch(second)).text(), "second");
+	for (const none of ["notes.txt", "gone.png", "https://x.example/a.png", "data:image/png;base64,AA", "//nas/films/a.png", "\\\\nas\\films\\a.png", "file://nas/a.png"]) assert.equal(server.picture(none, cwd), undefined, none);
 });
 
 test("embeds of sound get a low box, and nothing but embeds changes", () => {

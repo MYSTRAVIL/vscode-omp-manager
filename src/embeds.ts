@@ -123,6 +123,13 @@ export interface Probe {
 	format: string;
 	video?: string;
 	audio?: string;
+	/** The picture as it shows: turned, and with square pixels. */
+	size?: Size;
+}
+
+export interface Size {
+	width: number;
+	height: number;
 }
 
 // VS Code ships Chromium without AAC, so most .mp4 files would play silent.
@@ -156,11 +163,54 @@ function run(program: string, args: string[], timeout: number): Promise<string> 
 	});
 }
 
-async function probeFile(file: string): Promise<Probe> {
-	const out = JSON.parse(await run("ffprobe", ["-v", "error", "-protocol_whitelist", "file", "-show_entries", "format=format_name:stream=codec_type,codec_name", "-of", "json", file], 30_000));
-	const codec = (type: string) => (out.streams as { codec_type: string; codec_name?: string }[] | undefined)?.find((s) => s.codec_type === type)?.codec_name;
-	return { format: out.format?.format_name ?? "", video: codec("video"), audio: codec("audio") };
+interface Stream {
+	codec_type: string;
+	codec_name?: string;
+	width?: number;
+	height?: number;
+	sample_aspect_ratio?: string;
+	side_data_list?: { rotation?: number }[];
 }
+
+async function probeFile(file: string, timeout = 30_000): Promise<Probe> {
+	const entries = "format=format_name:stream=codec_type,codec_name,width,height,sample_aspect_ratio:stream_side_data=rotation";
+	const out = JSON.parse(await run("ffprobe", ["-v", "error", "-protocol_whitelist", "file", "-show_entries", entries, "-of", "json", file], timeout));
+	const stream = (type: string) => (out.streams as Stream[] | undefined)?.find((s) => s.codec_type === type);
+	const video = stream("video");
+	return { format: out.format?.format_name ?? "", video: video?.codec_name, audio: stream("audio")?.codec_name, size: video && shownSize(video) };
+}
+
+function shownSize({ width, height, sample_aspect_ratio, side_data_list }: Stream): Size | undefined {
+	if (!width || !height) return undefined;
+	const [x, y] = (sample_aspect_ratio ?? "").split(":").map(Number);
+	const shown = { width: x > 0 && y > 0 ? (width * x) / y : width, height };
+	const turned = side_data_list?.some((d) => Math.abs(d.rotation ?? 0) % 180 === 90);
+	return turned ? { width: shown.height, height: shown.width } : shown;
+}
+
+// ---- Size of the box ----
+
+/** The box of a video that was not measured has this shape. */
+const USUAL: Size = { width: 1920, height: 1080 };
+/** The largest box, and the narrowest one the player's buttons fit in. */
+const BOX: Size = { width: 720, height: 540 };
+const MIN_WIDTH = 320;
+/** The bar with buttons under a comparison. */
+const COMPARE_BAR = 39;
+const COMPARE_MIN_WIDTH = 400;
+/** Output waits for this, so it is short. */
+const MEASURE_MS = 1500;
+
+/** The box for a picture of `size`: its shape, at most `BOX`, and not larger than the picture itself unless the buttons need it. */
+export function boxOf(size: Size, compare = false): Size {
+	const scale = Math.min(BOX.width / size.width, BOX.height / size.height, Math.max(1, MIN_WIDTH / size.width));
+	const width = Math.round(size.width * scale);
+	const height = Math.round(size.height * scale);
+	return compare ? { width: Math.max(width, COMPARE_MIN_WIDTH), height: height + COMPARE_BAR } : { width, height };
+}
+
+/** Whether the `file:` address of an embed shows a video, or two files compared. */
+const hasShape = (url: string) => /^file:/i.test(url) && (mediaKind(url.split(/[?#]/)[0]) === "video" || /^[^#]*\?vs=/.test(url));
 
 /** A media file as VS Code can play it. */
 interface Playable {
@@ -241,6 +291,10 @@ const inside = (root: string, file: string) => {
 export class EmbedServer {
 	private readonly grants = new Map<string, Grant>();
 	private readonly prepared = new Map<string, Promise<Playable>>();
+	/** The id of each picture's address, by file and version. */
+	private readonly pictures = new Map<string, string>();
+	/** The server's address once it listens. */
+	private address: string | undefined;
 	private server: http.Server | undefined;
 	private base: Promise<string> | undefined;
 	/** One conversion at a time. */
@@ -265,15 +319,67 @@ export class EmbedServer {
 		return this.add({ media: [], file });
 	}
 
+	/** Starts the server: `picture` has no addresses before that. */
+	async ready(): Promise<void> {
+		await this.start();
+	}
+
+	/**
+	 * An address Tern can fetch the picture from that a reply names with `src`; undefined when it names no picture
+	 * on this computer. The same for as long as the file does not change, so the reply does not either.
+	 */
+	picture(src: string, cwd: string): string | undefined {
+		// A share on another machine: opening it would send the user's Windows login there.
+		if (this.address === undefined || /^[\\/]{2}/.test(src)) return undefined;
+		let named = src;
+		if (/^file:/i.test(src)) {
+			try {
+				named = parseEmbedUrl(src).file;
+			} catch {
+				return undefined;
+			}
+		} else if (/^[a-z][\w+.-]+:/i.test(src)) return undefined;
+		if (mediaKind(named) !== "image") return undefined;
+		const file = existing(path.resolve(cwd, named));
+		const stat = file === undefined ? undefined : fs.statSync(file, { throwIfNoEntry: false });
+		if (file === undefined || !stat?.isFile()) return undefined;
+		const version = `${file}\0${stat.mtimeMs}\0${stat.size}`;
+		const known = this.pictures.get(version);
+		if (known !== undefined && this.grants.has(known)) return `${this.address}/${known}`;
+		const id = this.grantId({ media: [], file });
+		this.pictures.set(version, id);
+		return `${this.address}/${id}`;
+	}
+
+	/** The box an embed should get, or undefined to leave it to Tern. */
+	async box(url: string, cwd: string): Promise<Size | undefined> {
+		let named: { file: string; versus?: string };
+		try {
+			named = parseEmbedUrl(url);
+		} catch {
+			return undefined;
+		}
+		const file = existing(path.resolve(cwd, named.file));
+		if (file === undefined) return undefined;
+		const probe = await probeFile(file, MEASURE_MS).catch((err) => {
+			this.log(`cannot measure ${file}: ${err}`);
+			return undefined;
+		});
+		return boxOf(probe?.size ?? USUAL, named.versus !== undefined);
+	}
+
 	private async add(grant: Grant): Promise<string> {
-		const base = await this.start();
+		return `${await this.start()}/${this.grantId(grant)}`;
+	}
+
+	private grantId(grant: Grant): string {
 		const id = crypto.randomBytes(16).toString("hex");
 		this.grants.set(id, grant);
 		for (const old of this.grants.keys()) {
 			if (this.grants.size <= MAX_GRANTS) break;
 			this.grants.delete(old);
 		}
-		return `${base}/${id}`;
+		return id;
 	}
 
 	dispose(): void {
@@ -392,7 +498,7 @@ export class EmbedServer {
 			server.once("error", reject);
 			server.listen(0, "127.0.0.1", () => {
 				server.unref();
-				resolve(this.external(`http://127.0.0.1:${(server.address() as AddressInfo).port}`).then((base) => base.replace(/\/$/, "")));
+				resolve(this.external(`http://127.0.0.1:${(server.address() as AddressInfo).port}`).then((base) => (this.address = base.replace(/\/$/, ""))));
 			});
 		});
 		this.base.catch(() => (this.base = undefined));
@@ -487,6 +593,7 @@ export class EmbedServer {
 // ---- omp's output ----
 
 const TEXT_VALUE = '"(?:[^"\\\\]|\\\\.)*"';
+const EMBED_ROLE = '"role":"omp.embed"';
 const EMBED = new RegExp(`("k":"web","p":\\{"role":"omp\\.embed","url":(${TEXT_VALUE}))(?:,"title":(${TEXT_VALUE}))?`, "g");
 const TSP_START = "\x1b_tsp;";
 /** Height of the box of an embed with only sound: the player's bar. */
@@ -501,14 +608,27 @@ const MAX_OPEN = 128 * 1024;
 export class EmbedNames {
 	private readonly byName = new Map<string, string>();
 	private readonly byUrl = new Map<string, string>();
+	/** The box of each video and comparison; undefined for one that Tern sizes. */
+	private readonly boxes = new Map<string, Size | undefined>();
 
 	/** Caption and address of every embed so far. */
 	all(): [string, string][] {
 		return [...this.byName];
 	}
 
+	/** The embeds in `data` whose box depends on their file and is not known yet. */
+	unmeasured(data: string): string[] {
+		if (!data.includes(EMBED_ROLE)) return [];
+		const urls = [...data.matchAll(EMBED)].map(([, , address]) => JSON.parse(address) as string);
+		return [...new Set(urls)].filter((url) => hasShape(url) && !this.boxes.has(url));
+	}
+
+	measured(url: string, box: Size | undefined): void {
+		this.boxes.set(url, box);
+	}
+
 	/**
-	 * `data` with those captions, and the embeds new in it. `rest` is a message whose end has not come yet, to
+	 * `data` with those captions and boxes, and the embeds new in it. `rest` is a message whose end has not come yet, to
 	 * prepend to the next output; with `last` there is none. An embed that omp cuts in two messages is not found.
 	 */
 	read(data: string, last = false): { text: string; rest: string; added: [string, string][] } {
@@ -528,9 +648,81 @@ export class EmbedNames {
 			}
 			// omp 19.9 tells Tern no size, and sound would get the large box of a page.
 			const sound = /^file:/i.test(url) && mediaKind(url.split(/[?#]/)[0]) === "audio";
-			return `${start},"title":${JSON.stringify(name)}${sound ? `,"w":"100%","h":"${SOUND_HEIGHT}"` : ""}`;
+			const box = this.boxes.get(url);
+			const size = sound ? `,"w":"100%","h":"${SOUND_HEIGHT}"` : box ? `,"w":"${box.width}px","h":"${box.height}px"` : "";
+			return `${start},"title":${JSON.stringify(name)}${size}`;
 		});
 		return { text, rest: data.slice(whole), added };
+	}
+}
+
+// A picture on a line of its own comes from omp with its bytes. One inside a `:::` block, a list or a table, and every
+// `![](…)`, stays in the Markdown, and Tern's web build has no files to read it from. It does fetch web addresses, so
+// those pictures get one.
+const VALUE = `(?:${TEXT_VALUE}|[\\w.-]+)`;
+/** The text of a Markdown node: a new node, more text for it, or other text. */
+const MARKDOWN = new RegExp(
+	`"id":(${TEXT_VALUE}),"k":"md","p":\\{(?:"\\w+":${VALUE},)*?"text":(${TEXT_VALUE})|\\["text",(${TEXT_VALUE}),"(append|replace)",(${TEXT_VALUE})|\\["set",(${TEXT_VALUE}),\\{(?:"\\w+":${VALUE},)*?"text":(${TEXT_VALUE})`,
+	"g",
+);
+/** Code in a line, which comes first so that nothing in it counts, an `<img>` tag, or a Markdown picture. */
+const PICTURE = /(`+)(?!`).*?[^`]\1(?!`)|(<img\b[^>]*?\ssrc\s*=\s*)(?:"([^"]*)"|'([^']*)')|(!\[[^\]]*\]\()(?:<([^<>]*)>|([^\s()]+))/gi;
+
+/** Where a text that still grows ends. */
+interface Tail {
+	/** The marks that opened the code block it ends in. */
+	fence?: string;
+	/** Its last line. */
+	line: string;
+}
+
+/** Gives the pictures in omp's Markdown addresses that Tern can fetch. */
+export class MarkdownPictures {
+	private readonly tails = new Map<string, Tail>();
+
+	/** `address`: what to write for the source of a picture; undefined leaves it as it is. */
+	constructor(private readonly address: (src: string) => string | undefined) {}
+
+	/** `data`, whole messages of omp's output, with those addresses. */
+	read(data: string): string {
+		if (!data.includes('"text"')) return data;
+		return data.replace(MARKDOWN, (all: string, node?: string, text?: string, grown?: string, how?: string, piece?: string, set?: string, reset?: string) => {
+			const id = (node ?? grown ?? set)!;
+			const wire = (text ?? piece ?? reset)!;
+			// Text of another kind of node, such as code.
+			if (node === undefined && !this.tails.has(id)) return all;
+			const before = how === "append" ? this.tails.get(id)! : { line: "" };
+			const plain: string = JSON.parse(wire);
+			const shown = this.rewrite(id, plain, before);
+			return shown === plain ? all : all.slice(0, -wire.length) + JSON.stringify(shown);
+		});
+	}
+
+	private rewrite(id: string, text: string, { fence, line: start }: Tail): string {
+		const lines = text.split("\n");
+		const out = lines.map((piece, n) => {
+			// Tern has the start of this line already.
+			const had = n === 0 ? start : "";
+			const line = had + piece;
+			const marks = /^[\s>]*(?:(?:[-*+]|\d+[.)])\s+)*(`{3,}|~{3,})(.*)$/.exec(line);
+			const inCode = fence !== undefined;
+			// The last line can still grow, so whether it opens or closes a block shows with the next piece.
+			if (marks && n < lines.length - 1) {
+				if (fence === undefined) fence = marks[1];
+				else if (marks[1].startsWith(fence) && !marks[2].trim()) fence = undefined;
+			}
+			if (inCode || marks) return piece;
+			return line
+				.replace(PICTURE, (all: string, _code, tag?: string, double?: string, single?: string, open?: string, angled?: string, bare?: string, at = 0) => {
+					const src = double ?? single ?? angled ?? bare;
+					const address = src && at >= had.length ? this.address(src.replaceAll("&amp;", "&")) : undefined;
+					if (!address) return all;
+					return tag ? `${tag}"${address}"` : `${open}${address}`;
+				})
+				.slice(had.length);
+		});
+		this.tails.set(id, { fence, line: (lines.length > 1 ? "" : start) + lines.at(-1)! });
+		return out.join("\n");
 	}
 }
 

@@ -154,6 +154,8 @@ const EMBEDS = `# Embeds in this chat
 An \`<iframe src="…" title="…"></iframe>\` alone on its line also shows local files. The path is relative to the working directory, with spaces as they are. All of these need \`<iframe>\`; \`<img>\` shows only a plain picture:
 - Video and audio play: \`<iframe src="out/my clip.mp4" title="…"></iframe>\`, or \`voice.mp3\`. \`#t=83\` or \`#t=1:23\` after the name opens at that moment, \`#t=83,95\` plays only that part. Pointing out moments in a video? One embed per moment.
 - Two pictures or two videos under a slider: \`<iframe src="before.png?vs=after.png" title="…"></iframe>\`.
+- A video or a comparison gets a box of its own shape.
+- An \`<iframe>\` works only at the top level of a reply: inside \`:::columns\` or another \`:::\` block it shows as text. Pictures (\`<img>\`) from this computer show there too, so use columns for pictures side by side.
 - HTML files run their scripts. They have no storage and cannot fetch other local files: put the data into the page.
 Embed a file the user should see or hear now; otherwise name its path.`;
 

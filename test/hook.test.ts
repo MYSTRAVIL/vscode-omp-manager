@@ -121,6 +121,8 @@ test("reads the exit from the file the session moved to", () => {
 });
 
 test("the agent learns about embeds once, and only in a Tern tab's own session", (t) => {
+	// Set already when the tests run inside a Tern tab.
+	delete process.env.OMP_MANAGER_EMBEDS;
 	t.after(() => delete process.env.OMP_MANAGER_EMBEDS);
 	const start = (systemPrompt: string[]) => (emit("before_agent_start", { systemPrompt })[0] as { systemPrompt: string[] } | undefined)?.systemPrompt;
 	publish(session());

@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as vscode from "vscode";
-import { EmbedNames, type EmbedTheme, EmbedServer } from "./embeds";
+import { EmbedNames, type EmbedTheme, EmbedServer, MarkdownPictures } from "./embeds";
 import type { SessionHost } from "./hosts";
 import type { Pty, PtyOptions } from "./pty";
 import { restartGpuProcess } from "./gpuProcess";
@@ -301,6 +301,9 @@ export class TernHost implements SessionHost, vscode.Disposable {
 	private readonly modes = new TerminalModes();
 	/** The embeds in omp's output, for the page to put frames on. */
 	private readonly embedNames = new EmbedNames();
+	private readonly pictures = new MarkdownPictures((src) => embedServer(this.ctx, this.log).picture(src, this.folder));
+	/** Output waits until the files of new embeds are measured: Tern takes a box's size only with the box. */
+	private measuring = false;
 	/** omp wants focus reports. */
 	private focusReports = false;
 	/** The page has the keyboard focus; undefined until it says so, and until then its tab counts. */
@@ -392,7 +395,7 @@ export class TernHost implements SessionHost, vscode.Disposable {
 <html lang="en" data-load="${this.loads}">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src ${csp} 'wasm-unsafe-eval'; connect-src ${csp} http://127.0.0.1:* https://raw.githubusercontent.com; style-src ${csp} 'unsafe-inline'; img-src ${csp} data: blob:; font-src ${csp} data:; frame-src http: https:;">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src ${csp} 'wasm-unsafe-eval'; connect-src ${csp} http://127.0.0.1:* http://localhost:* https://raw.githubusercontent.com; style-src ${csp} 'unsafe-inline'; img-src ${csp} data: blob:; font-src ${csp} data:; frame-src http: https:;">
 <style>
 html { scrollbar-color: auto; }
 html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: var(--vscode-editor-background); }
@@ -532,10 +535,15 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 		}
 	}
 
+	/** The folder that relative paths in replies start from. */
+	private get folder(): string {
+		return this.launch.cwd ?? os.homedir();
+	}
+
 	/** Gives the page an address for a local file a reply embeds. */
 	private async embed(id: unknown, url: string, theme: EmbedTheme): Promise<void> {
 		try {
-			const embed = await embedServer(this.ctx, this.log).open(url, this.launch.cwd ?? os.homedir(), theme);
+			const embed = await embedServer(this.ctx, this.log).open(url, this.folder, theme);
 			this.post({ type: "embedServed", id, ...embed });
 		} catch (err) {
 			this.log.error(`[${this.launch.label}] cannot show ${url}: ${err}`);
@@ -576,11 +584,12 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 		// VS Code hands a webview its files at about 250 MB/s, half a second for the module. This computer's own
 		// network takes half of that. In a remote window it would be the other computer's.
 		let near: string | undefined;
-		if (vscode.env.remoteName === undefined) {
-			near = await embedServer(this.ctx, this.log).share(files[1]).catch((err) => {
-				this.log.warn(`[${this.launch.label}] cannot serve Tern's module; VS Code hands it over instead: ${err}`);
-				return undefined;
-			});
+		const server = embedServer(this.ctx, this.log);
+		try {
+			if (vscode.env.remoteName === undefined) near = await server.share(files[1]);
+			else await server.ready();
+		} catch (err) {
+			this.log.warn(`[${this.launch.label}] cannot serve files to Tern, so its module comes from VS Code and local pictures and videos do not show: ${err}`);
 		}
 		this.post({ type: "start", glue, wasm, near, shown, theme: themeKind(), chords: this.chords(), chat: this.chat() });
 	}
@@ -694,11 +703,25 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 	private flush(): void {
 		clearTimeout(this.outTimer);
 		this.outTimer = undefined;
-		if (!this.outbox || !this.shown) return;
+		if (!this.outbox || !this.shown || this.measuring) return;
+		const unmeasured = this.embedNames.unmeasured(this.outbox);
+		if (unmeasured.length) {
+			this.measuring = true;
+			void this.measure(unmeasured).then(() => {
+				this.measuring = false;
+				this.flush();
+			});
+			return;
+		}
 		const { text, rest, added } = this.embedNames.read(this.outbox, this.procExited);
 		this.outbox = rest;
 		if (added.length) this.post({ type: "embeds", addresses: added });
-		if (text) this.post({ type: "output", data: this.encoder.encode(text) });
+		if (text) this.post({ type: "output", data: this.encoder.encode(this.pictures.read(text)) });
+	}
+
+	private async measure(urls: string[]): Promise<void> {
+		const server = embedServer(this.ctx, this.log);
+		await Promise.all(urls.map(async (url) => this.embedNames.measured(url, await server.box(url, this.folder))));
 	}
 
 	private onExit(exitCode: number): void {
@@ -737,7 +760,7 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 			}
 		});
 		for (const n of [name, decoded]) {
-			const file = /^~[\\/]/.test(n) ? path.join(os.homedir(), n.slice(2)) : path.resolve(this.launch.cwd ?? os.homedir(), n);
+			const file = /^~[\\/]/.test(n) ? path.join(os.homedir(), n.slice(2)) : path.resolve(this.folder, n);
 			if (fs.existsSync(file)) return file;
 		}
 		return undefined;

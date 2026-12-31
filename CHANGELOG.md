@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.18.3
+
+- Pictures from your computer show everywhere in a reply of a Tern session: side by side in columns, in tables and lists, and as Markdown pictures (`![](shot.png)`). Until now only a picture on a line of its own showed, and the others were a small label with their name.
+- A video gets a box of its own shape. An upright clip no longer sits in a box as wide as the chat, and no video is wider than 720 pixels. The same goes for two pictures or videos under a slider. This needs ffmpeg; without it every video gets a 16:9 box.
+
 ## 0.18.2
 
 - The extension starts with the window instead of after all other extensions, so **New session** works seconds sooner. With `omp.focusOnStartup`, the sidebar opens at once and no longer waits until every session is restored.
