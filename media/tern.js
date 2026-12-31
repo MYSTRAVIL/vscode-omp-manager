@@ -624,29 +624,42 @@ window.addEventListener("focus", () => {
 
 const SLOW_MS = 8000;
 
-/** Logs how far a page got that has not drawn after 8 s. Returns what tells it the next step, and the end with none. */
-function watchStart() {
+/**
+ * Logs how far a page got that has not drawn after 8 s, and how long each step took. Returns what tells it the next
+ * step, and the end with none. `shown`: the page waited for its tab to show, which does not count.
+ */
+function watchStart(/** @type {boolean} */ shown) {
 	let step = "looking for a graphics adapter";
 	let frame = false;
+	let since = performance.now();
+	const opened = shown ? since : 0;
+	// The page's own load and the wait for the host's `start` came before.
+	const took = shown ? [] : [`waiting for the extension ${Math.round(since)} ms`];
 	requestAnimationFrame(() => (frame = true));
 	const timer = setTimeout(
 		() => post({ type: "log", text: `Tern has not drawn after ${SLOW_MS / 1000} s: ${step}; page ${document.visibilityState}, ${frame ? "gets" : "gets no"} animation frames` }),
 		SLOW_MS,
 	);
 	return (/** @type {string} */ next = "") => {
+		if (!step) return;
+		const now = performance.now();
+		took.push(`${step} ${Math.round(now - since)} ms`);
+		since = now;
 		step = next;
-		if (!next) clearTimeout(timer);
+		if (next) return;
+		clearTimeout(timer);
+		post({ type: "log", text: `Tern's page took ${Math.round(now - opened)} ms: ${took.join(", ")}` });
 	};
 }
 
-/** @param {{ glue: string, wasm: string, theme: string, chords: KeySpec[][], chat: Chat }} m */
+/** `near`: a faster address of `wasm`. @param {{ glue: string, wasm: string, near?: string, shown: boolean, theme: string, chords: KeySpec[][], chat: Chat }} m */
 async function start(m) {
 	chords = m.chords;
 	chat = m.chat;
 	if (surface || starting) return;
 	starting = true;
 	showStatus("Starting Tern…");
-	const reached = watchStart();
+	const reached = watchStart(m.shown);
 	try {
 		const nav = /** @type {any} */ (navigator);
 		if (!nav.gpu) {
@@ -660,7 +673,14 @@ async function start(m) {
 		post({ type: "mounting" });
 		reached("loading the renderer");
 		const { default: init, mountSurface } = await import(m.glue);
-		await init({ module_or_path: m.wasm });
+		try {
+			await init({ module_or_path: m.near ?? m.wasm });
+		} catch (err) {
+			if (!m.near) throw err;
+			// Something on this computer keeps the page from it: a security program, a proxy.
+			post({ type: "log", text: `Tern's module did not come from ${m.near} (${err}); loading it through VS Code` });
+			await init({ module_or_path: m.wasm });
+		}
 		reached("mounting");
 		canvas.addEventListener("stencil-crash", (e) => fail(`Tern stopped after an error: ${/** @type {CustomEvent} */ (e).detail}`));
 		shownChat = chat;

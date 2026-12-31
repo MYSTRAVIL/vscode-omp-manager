@@ -2,7 +2,7 @@
   "name": "omp-manager",
   "displayName": "OMP Session Manager",
   "description": "Oh My Pi sidebar: usage limits, session history, one-click resume, and terminal restore across VS Code restarts.",
-  "version": "0.18.1",
+  "version": "0.18.2",
   "publisher": "mystravil",
   "license": "MIT",
   "repository": {
@@ -34,7 +34,7 @@
   },
   "main": "./out/extension.js",
   "activationEvents": [
-    "onStartupFinished"
+    "*"
   ],
   "contributes": {
     "viewsContainers": {
@@ -621,7 +621,7 @@
     "test": "tsc -p tsconfig.test.json && node --test --require ./out-test/test/setup.js \"out-test/test/*.test.js\"",
     "build:hook": "bun build hook/vscode-session-restore.ts --target bun --format esm --external \"@oh-my-pi/*\" --outfile out/hook/vscode-session-restore.js",
     "vscode:prepublish": "npm run compile && npm run build:hook",
-    "package": "vsce package"
+    "package": "vsce package --allow-star-activation"
   },
   "devDependencies": {
     "@mystravil/omp-session-core": "0.1.6",

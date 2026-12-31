@@ -209,6 +209,8 @@ interface Grant {
 	media: { file: string; playable: () => Promise<Playable> }[];
 	/** The folder `f/` serves. */
 	root?: string;
+	/** The one file this address serves, for the Tern page to fetch. */
+	file?: string;
 }
 
 /** An embed's address, and whether its page plays something. */
@@ -254,15 +256,24 @@ export class EmbedServer {
 
 	/** An address for the `file:` address of an embed, with relative names in it resolved in `cwd`. */
 	async open(url: string, cwd: string, theme: EmbedTheme = {}): Promise<Embed> {
+		const { grant, at, media, sound } = this.grant(url, cwd, theme);
+		return { src: `${await this.add(grant)}/${at}`, media, sound };
+	}
+
+	/** An address the Tern page can fetch `file` from. */
+	share(file: string): Promise<string> {
+		return this.add({ media: [], file });
+	}
+
+	private async add(grant: Grant): Promise<string> {
 		const base = await this.start();
 		const id = crypto.randomBytes(16).toString("hex");
-		const { grant, at, media, sound } = this.grant(url, cwd, theme);
 		this.grants.set(id, grant);
 		for (const old of this.grants.keys()) {
 			if (this.grants.size <= MAX_GRANTS) break;
 			this.grants.delete(old);
 		}
-		return { src: `${base}/${id}/${at}`, media, sound };
+		return `${base}/${id}`;
 	}
 
 	dispose(): void {
@@ -403,6 +414,10 @@ export class EmbedServer {
 		res.setHeader("Referrer-Policy", "no-referrer");
 		res.setHeader("X-Content-Type-Options", "nosniff");
 
+		if (grant.file !== undefined) {
+			res.setHeader("Access-Control-Allow-Origin", "*");
+			return this.send(req, res, grant.file);
+		}
 		const [what, ...below] = rest;
 		const text = (type: string, body: string | Buffer) => {
 			res.writeHead(200, { "Content-Type": type });
@@ -460,7 +475,8 @@ export class EmbedServer {
 			res.end();
 			return;
 		}
-		const stream = fs.createReadStream(file, { start, end });
+		// Big pieces: the 120 MB of Tern's module would take 1900 turns of the event loop in Node's 64 KB.
+		const stream = fs.createReadStream(file, { start, end, highWaterMark: 1024 * 1024 });
 		stream.on("error", () => res.destroy());
 		// The player drops a request when it seeks.
 		res.on("close", () => stream.destroy());

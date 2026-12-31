@@ -102,6 +102,14 @@ test("only an embed's own address reaches its files, and only under this compute
 	assert.equal(await raw(src, pathname, { host: "evil.example:80" }), 403);
 });
 
+test("the Tern page can read a shared file, as the type its module needs", async (t) => {
+	const { dir, server } = setup(t, { "work/tern.wasm": "module" });
+	const answer = await fetch(await server.share(path.join(dir, "work", "tern.wasm")));
+	assert.equal(await answer.text(), "module");
+	assert.equal(answer.headers.get("content-type"), "application/wasm");
+	assert.equal(answer.headers.get("access-control-allow-origin"), "*");
+});
+
 test("a comparison takes its second file from the session's folder or beside the first, and names what is missing", async (t) => {
 	const { dir, server, url, cwd } = setup(t, { "work/shots/a 1.png": "A", "work/shots/b.png": "beside", "work/shots/c&d.png": "C", "work/top.png": "top", "work/x.mp3": "x" });
 	const second = async (versus: string) => {

@@ -22,9 +22,12 @@ function sessionFileOf(arg: SessionContext | undefined): string | undefined {
 	return typeof arg?.file === "string" ? arg.file : undefined;
 }
 
-export async function activate(context: vscode.ExtensionContext): Promise<void> {
+export function activate(context: vscode.ExtensionContext): void {
 	const activatedAt = Date.now();
-	const index = new SessionIndex({ first: listedFolders });
+	const index = new SessionIndex({
+		first: listedFolders,
+		keep: { file: path.join(context.globalStorageUri.fsPath, "sessions.json"), version: String(context.extension.packageJSON.version) },
+	});
 	const usage = new UsageService();
 	const tracker = new SessionTracker(context, context.asAbsolutePath("out/hook/vscode-session-restore.js"), index);
 
@@ -203,10 +206,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		}),
 	);
 
-	await tracker.start();
+	// Before the restore: its tabs take focus one after the other, and the sidebar need not wait for them.
+	if (vscode.workspace.getConfiguration("omp").get<boolean>("focusOnStartup", false)) {
+		void vscode.commands.executeCommand("workbench.view.extension.omp");
+	}
 
-	// Remote windows (SSH, WSL, containers) neither announce a handler nor take launch or focus requests.
-	if (vscode.env.remoteName === undefined) {
+	const restoreAndServe = async () => {
+		await tracker.start();
+		// Remote windows (SSH, WSL, containers) neither announce a handler nor take launch or focus requests.
+		if (vscode.env.remoteName !== undefined) return;
 		// Focus requests first: the handler file that announces them is written by the launch handler.
 		const focusRequests = new FocusRequestHandler(tracker);
 		context.subscriptions.push(focusRequests);
@@ -214,9 +222,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		const launchRequests = new LaunchRequestHandler(tracker, context.extension, activatedAt);
 		context.subscriptions.push(launchRequests);
 		await launchRequests.start();
-	}
-
-	if (vscode.workspace.getConfiguration("omp").get<boolean>("focusOnStartup", false)) {
-		void vscode.commands.executeCommand("workbench.view.extension.omp");
-	}
+	};
+	// Not awaited: VS Code holds the other extensions back until this one, which starts with the window (`*`), is
+	// active, and a restore takes seconds for each session.
+	void restoreAndServe().catch((err) => tracker.log.error(`Could not restore the sessions or take requests: ${err instanceof Error ? err.stack : err}`));
 }

@@ -31,6 +31,13 @@ interface CacheEntry {
 	info: SessionInfo | null;
 }
 
+/** What the first scan of a window found, in a file for the next window. */
+interface KeptIndex {
+	version: string;
+	root: string;
+	sessions: { mtimeMs: number; info: SessionInfo }[];
+}
+
 // The title and session header are the first two lines. Title lines are padded so omp can
 // rewrite them in place. The first prompt follows within a few KB, or since omp 19.8.6 after a
 // record of the system prompt: 77 KB in at the median, 553 KB at most in 318 sessions. A head
@@ -140,6 +147,12 @@ export interface SessionIndexOptions {
 	root?: string;
 	/** Folders whose sessions the first scan reads first. */
 	first?: () => readonly string[];
+	/**
+	 * Where to keep what was read for the next window, which then reads only the sessions that changed:
+	 * a stat each instead of a read each. A file of another `version` does not count, since this one may
+	 * find other things in a session.
+	 */
+	keep?: { file: string; version: string };
 	debounceMs?: number;
 	maxWaitMs?: number;
 }
@@ -160,6 +173,7 @@ export class SessionIndex implements vscode.Disposable {
 	/** `root` with links resolved; set on the first symlinked transcript. */
 	private realRoot: string | undefined;
 	private readonly first: () => readonly string[];
+	private readonly keep: SessionIndexOptions["keep"];
 	private readonly debounceMs: number;
 	private readonly maxWaitMs: number;
 	// Keyed by normPath(file).
@@ -183,6 +197,7 @@ export class SessionIndex implements vscode.Disposable {
 	constructor(opts: SessionIndexOptions = {}) {
 		this.root = opts.root ?? sessionsDir();
 		this.first = opts.first ?? (() => []);
+		this.keep = opts.keep;
 		// Not Promise.withResolvers: VS Code 1.90's extension host runs Node 20.
 		this.firstRead = new Promise((resolve) => (this.resolveFirst = resolve));
 		this.debounceMs = opts.debounceMs ?? DEBOUNCE_MS;
@@ -272,7 +287,8 @@ export class SessionIndex implements vscode.Disposable {
 
 	/**
 	 * Full scan of every bucket, the ones for `first` before the others, yielding between slices.
-	 * Returns whether the listing changed.
+	 * `ready()` resolves in between, at once when no bucket is for `first`: a new project must not wait
+	 * for the history of all others. Returns whether the listing changed.
 	 */
 	private async scan(first: readonly string[] = []): Promise<boolean> {
 		const seen = new Set<string>();
@@ -292,7 +308,7 @@ export class SessionIndex implements vscode.Disposable {
 			buckets = [...now, ...later];
 		}
 		for (const [i, bucket] of buckets.entries()) {
-			if (ahead && i === ahead) {
+			if (first.length && i === ahead) {
 				this.sorted = undefined;
 				this.resolveFirst();
 				await setImmediate();
@@ -326,13 +342,47 @@ export class SessionIndex implements vscode.Disposable {
 	/** Resolves once the first full scan is done; starts it on the first call. */
 	ensure(): Promise<void> {
 		this.scanned ??= this.run(async () => {
-			await this.scan(this.first());
+			this.recall();
+			const dirty = await this.scan(this.first());
 			this.sorted = undefined;
 			this.resolveFirst();
 			// For those that listed the first sessions already.
 			this.changed.fire();
+			if (dirty) void this.store();
 		});
 		return this.scanned;
+	}
+
+	/** Takes over what the last window read. The scan then checks each file's time against it. */
+	private recall(): void {
+		if (!this.keep) return;
+		let kept: KeptIndex;
+		try {
+			kept = JSON.parse(fs.readFileSync(this.keep.file, "utf8"));
+		} catch {
+			return; // The first window, or a file cut short.
+		}
+		if (kept.version !== this.keep.version || kept.root !== this.root) return;
+		for (const { mtimeMs, info } of kept.sessions) this.cache.set(normPath(info.file), { mtimeMs, info });
+	}
+
+	private async store(): Promise<void> {
+		if (!this.keep) return;
+		const { file, version } = this.keep;
+		const kept: KeptIndex = { version, root: this.root, sessions: [] };
+		// A file without a session may just have been unreadable, so the next window looks again.
+		for (const { mtimeMs, info } of this.cache.values()) if (info) kept.sessions.push({ mtimeMs, info });
+		// Through a file of its own, so another window never reads it half written.
+		const part = `${file}.${process.pid}.tmp`;
+		try {
+			await fs.promises.mkdir(path.dirname(file), { recursive: true });
+			await fs.promises.writeFile(part, JSON.stringify(kept));
+			await fs.promises.rename(part, file);
+		} catch (err) {
+			// Windows refuses the rename while another window reads the file; that one stores its own.
+			log.info(`Could not keep the session list for the next window: ${err}`);
+			await fs.promises.rm(part, { force: true }).catch(() => undefined);
+		}
 	}
 
 	/** Resolves once the first scan has read the sessions of `first`; `onDidChange` tells when the rest is there. */

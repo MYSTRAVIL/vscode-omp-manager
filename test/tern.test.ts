@@ -110,12 +110,12 @@ const HELLO = '{"r":"hello","v":1,"term":"tern","kinds":["text"],"cols":200,"dar
 const QUERY = '\x1b_tsp;q;{"q":"hello","v":[1]}\x1b\\';
 
 /** A TernHost on a fake webview and pseudoterminal. */
-function fakeTern(stored?: unknown) {
+function fakeTern(hello?: unknown, size?: unknown) {
 	const none = { dispose() {} };
 	const posted: { type: string; data?: Uint8Array }[] = [];
 	const writes: string[] = [];
 	const sizes: number[][] = [];
-	const state = new Map<string, unknown>([["tern.hello", stored]]);
+	const state = new Map<string, unknown>([["tern.hello", hello], ["tern.size", size]]);
 	let receive: (m: unknown) => void = () => {};
 	let print: (data: string) => void = () => {};
 	let gone = () => {};
@@ -158,12 +158,11 @@ function fakeTern(stored?: unknown) {
 	return { host, page, print: (d: string) => print(d), shown, writes, sizes, state };
 }
 
-test("omp starts without a page that does not draw, stays native, and the page gets everything once it draws", (t) => {
+test("omp starts with its tab, before the page draws, stays native, and the page gets everything once it draws", (t) => {
 	t.mock.timers.enable({ apis: ["setTimeout"] });
 	const tern = fakeTern({ version: TERN_VERSION, reply: HELLO });
 	t.after(() => tern.host.dispose());
-	t.mock.timers.tick(9_999);
-	assert.deepEqual(tern.sizes, [], "a page that takes its usual time sets the size");
+	assert.deepEqual(tern.sizes, [], "not before the caller listens to the host's events");
 	t.mock.timers.tick(1);
 	assert.deepEqual(tern.sizes, [[120, 40]]);
 	tern.print(QUERY.slice(0, 12));
@@ -176,6 +175,7 @@ test("omp starts without a page that does not draw, stays native, and the page g
 	tern.page({ type: "resize", cols: 90, rows: 30 });
 	tern.page({ type: "mounted" });
 	assert.deepEqual(tern.sizes.at(-1), [90, 30]);
+	assert.deepEqual(tern.state.get("tern.size"), { cols: 90, rows: 30 }, "the next tab starts omp at this size");
 	assert.equal(tern.writes.length, 1, "the page has the whole interface, so omp need not send it again");
 });
 
@@ -183,7 +183,7 @@ test("output past the limit is dropped for a page that never drew, and omp then 
 	t.mock.timers.enable({ apis: ["setTimeout"] });
 	const tern = fakeTern({ version: TERN_VERSION, reply: HELLO });
 	t.after(() => tern.host.dispose());
-	t.mock.timers.tick(10_000);
+	t.mock.timers.tick(1);
 	tern.print("\x1b[>1u");
 	tern.print("x".repeat(5 << 20));
 	tern.print("later");
@@ -197,7 +197,7 @@ test("without an answer kept from this Tern version, omp gets the one that ships
 	t.mock.timers.enable({ apis: ["setTimeout"] });
 	const tern = fakeTern({ version: "1.0.2", reply: HELLO });
 	t.after(() => tern.host.dispose());
-	t.mock.timers.tick(10_000);
+	t.mock.timers.tick(1);
 	tern.print(QUERY);
 	const [body] = tern.writes.map((w) => JSON.parse(w.slice("\x1b_tsp;r;".length, -2)));
 	assert.deepEqual(body, { ...JSON.parse(TERN_HELLO), cols: 120, dark: true });
@@ -207,8 +207,8 @@ test("omp gets its hello at once while Tern still mounts, and again when it rest
 	t.mock.timers.enable({ apis: ["setTimeout"] });
 	const tern = fakeTern({ version: TERN_VERSION, reply: HELLO });
 	t.after(() => tern.host.dispose());
+	t.mock.timers.tick(1);
 	tern.page({ type: "mounting" });
-	t.mock.timers.tick(10_000);
 	tern.print(QUERY);
 	assert.equal(tern.writes.length, 1, "mounting, not mounted");
 	tern.page({ type: "resize", cols: 90, rows: 30 });
@@ -219,10 +219,11 @@ test("omp gets its hello at once while Tern still mounts, and again when it rest
 	assert.deepEqual(tern.writes.slice(1), [`\x1b_tsp;r;${HELLO.replace("200", "90")}\x1b\\`]);
 });
 
-test("a page that draws in time starts omp at its size, and its hello is kept for this Tern version", (t) => {
+test("omp starts at the last tab's size, which needs no resize when it fits, and the page's hello is kept for this Tern version", (t) => {
 	t.mock.timers.enable({ apis: ["setTimeout"] });
-	const tern = fakeTern({ version: "0.0.1", reply: "{}" });
+	const tern = fakeTern({ version: "0.0.1", reply: "{}" }, { cols: 90, rows: 30 });
 	t.after(() => tern.host.dispose());
+	t.mock.timers.tick(1);
 	tern.page({ type: "mounting" });
 	tern.page({ type: "resize", cols: 90, rows: 30 });
 	tern.print(QUERY);
@@ -233,7 +234,7 @@ test("a page that draws in time starts omp at its size, and its hello is kept fo
 	assert.deepEqual(tern.sizes, [[90, 30]], "one omp");
 });
 
-test("a tab closed before it draws starts no omp", (t) => {
+test("a tab closed at once starts no omp", (t) => {
 	t.mock.timers.enable({ apis: ["setTimeout"] });
 	const tern = fakeTern();
 	tern.host.dispose();

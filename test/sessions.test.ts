@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { after, test } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { bucketMayHold, parseSession, SessionIndex } from "../src/sessions";
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "omp-sessions-"));
@@ -256,16 +257,60 @@ test("the workspace's sessions are ready before the rest of the history is read,
 	}
 });
 
-test("a workspace without sessions waits for the whole scan instead of looking empty", async () => {
+test("a workspace without sessions is ready at once, not after the history of every other project", async () => {
 	const root = path.join(tmp, "first-none");
-	writeFile(path.join(root, "-other", "1.jsonl"), sessionLines({ title: "Other" }));
+	for (let i = 0; i < 50; i++) writeFile(path.join(root, `-other-${i}`, "1.jsonl"), sessionLines({ title: "Other" }));
 	const index = new SessionIndex({ root, first: () => [path.join(os.homedir(), "work", "mine")] });
 	try {
+		const rest = nextChange(index);
 		await index.ready();
-		assert.equal(index.list().length, 1);
+		assert.equal(index.list().length, 0);
+		await rest;
+		assert.equal(index.list().length, 50);
 	} finally {
 		index.dispose();
 	}
+});
+
+test("a window takes over what the last one read, and reads again only what changed since", async () => {
+	const root = path.join(tmp, "kept");
+	const keep = { file: path.join(tmp, "kept-storage", "sessions.json"), version: "1" };
+	/** Writes session `name` with `title`, last modified in minute `minute`. */
+	const put = (name: string, title: string, minute: number) => {
+		const file = writeFile(path.join(root, "-work", `${name}.jsonl`), sessionLines({ title }));
+		const time = new Date(Date.UTC(2026, 11, 1, 0, minute));
+		fs.utimesSync(file, time, time);
+		return file;
+	};
+	const titles = async (version = keep.version) => {
+		const index = new SessionIndex({ root, keep: { ...keep, version } });
+		try {
+			await index.ensure();
+			return index.list().map((s) => s.title).sort();
+		} finally {
+			index.dispose();
+		}
+	};
+	put("same", "same", 1);
+	put("changed", "changed", 1);
+	const deleted = put("deleted", "deleted", 1);
+	assert.deepEqual(await titles(), ["changed", "deleted", "same"]);
+	while (!fs.existsSync(keep.file)) await setImmediate();
+	const kept = fs.readFileSync(keep.file, "utf8");
+
+	// A new title under the old time shows whether the file was read.
+	put("same", "read again", 1);
+	put("changed", "new title", 2);
+	put("added", "added", 2);
+	fs.rmSync(deleted);
+	// Each window stores what it found, so later ones get the first one's file from a copy.
+	const from = async (content: string, version?: string) => {
+		keep.file = writeFile(path.join(tmp, "kept-storage", `${++n}.json`), content);
+		return titles(version);
+	};
+	assert.deepEqual(await from(kept), ["added", "new title", "same"]);
+	assert.deepEqual(await from(kept, "2"), ["added", "new title", "read again"], "another version may find other things in a session");
+	assert.deepEqual(await from(kept.slice(0, 40)), ["added", "new title", "read again"], "a file cut short counts as none");
 });
 
 test("SessionIndex.find parses a file it has not listed without adding it to the list", async () => {

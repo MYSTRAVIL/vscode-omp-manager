@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.18.2
+
+- The extension starts with the window instead of after all other extensions, so **New session** works seconds sooner. With `omp.focusOnStartup`, the sidebar opens at once and no longer waits until every session is restored.
+- A project without sessions shows its empty list at once. Until now it said "Loading…" until the sessions of all other projects were read.
+- The session list of a window builds on what the last window read, so a long history no longer slows down each new window.
+- A new Tern session is ready much sooner. omp starts together with the tab instead of after it, and Tern's 120 MB renderer is checked once after its download instead of in every window. On a PC with a long history the first tab of a window could stay grey for 10 seconds and more.
+- Several Tern sessions come back together instead of one after the other, so nine of them take about 2 seconds instead of 10. The window no longer jumps from tab to tab meanwhile.
+- A restored Tern tab loads Tern when you first open it, which takes about half a second. Until then it saves about 200 MB of memory. Its omp runs all the same, and the tab shows all it did.
+- Tern loads in about half the time in each tab.
+- The OMP log says how long each step of a Tern tab's start took.
+
 ## 0.18.1
 
 - A Tern session no longer opens in omp's plain terminal look when the PC is busy. omp waits one second for Tern to answer before it draws, and a slow tab missed that. In a tab from an older version that still looks like a terminal, `/restart` brings Tern's interface back.

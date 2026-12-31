@@ -53,8 +53,25 @@ export type AssetState = "ok" | "missing" | "corrupt";
 
 async function sha256(file: string): Promise<string> {
 	const hash = crypto.createHash("sha256");
-	await pipeline(fs.createReadStream(file), hash);
+	// In big pieces: each waits for its turn on the event loop, and with the default 64 KB the 120 MB module
+	// took 1900 turns, two seconds and more beside the first scan of the sessions.
+	await pipeline(fs.createReadStream(file, { highWaterMark: 4 * 1024 * 1024 }), hash);
 	return hash.digest("hex");
+}
+
+/**
+ * Names the asset files in `dir` by their pinned hash, size and time, so that files checked once are known
+ * again without hashing them. Undefined when one is missing.
+ */
+export function assetStamp(dir: string): string | undefined {
+	try {
+		return TERN_ASSETS.map(({ name, sha256 }) => {
+			const { size, mtimeMs } = fs.statSync(path.join(dir, name));
+			return `${sha256}:${size}:${mtimeMs}`;
+		}).join(" ");
+	} catch {
+		return undefined;
+	}
 }
 
 /** Whether `file` is `asset`: the size first, so a partial download costs no hashing. */

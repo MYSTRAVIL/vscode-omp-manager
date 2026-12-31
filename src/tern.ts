@@ -6,7 +6,7 @@ import { EmbedNames, type EmbedTheme, EmbedServer } from "./embeds";
 import type { SessionHost } from "./hosts";
 import type { Pty, PtyOptions } from "./pty";
 import { restartGpuProcess } from "./gpuProcess";
-import { checkAsset, ensureTernAssets, removeOldVersions, TERN_ASSETS, TERN_HELLO, TERN_VERSION } from "./ternAssets";
+import { assetStamp, checkAsset, ensureTernAssets, removeOldVersions, TERN_ASSETS, TERN_HELLO, TERN_VERSION } from "./ternAssets";
 import { parseChords } from "./ternKeys";
 import { TerminalModes } from "./ternModes";
 
@@ -19,12 +19,15 @@ export const TERN_VIEW_TYPE = "omp.tern";
 const OUTPUT_BATCH_MS = 4;
 // How long close() waits for omp to exit after its pseudoterminal closed.
 const EXIT_WAIT_MS = 5000;
-// omp starts at the size Tern reports, normally within 1 to 8 s. A page that does not draw for longer must not
-// hold it back: a phone that asked for the session gives up after a minute (seen 2026-12-28, 69 s, nobody at
-// the PC). omp then starts at this size, and the page gets what it missed once it draws.
-const PAGE_WAIT_MS = 10_000;
-const UNSEEN_COLS = 120;
-const UNSEEN_ROWS = 40;
+// omp starts with the tab, beside the page, which takes from one second to over a minute to draw. It starts at
+// the size the last tab had, or at this one, and gets the tab's own once Tern has measured it.
+const FIRST_SIZE = { cols: 120, rows: 40 };
+/** `globalState`: the size of the tab that drew last. */
+const SIZE_KEY = "tern.size";
+/** `globalState`: the `assetStamp` of the files that matched their hashes. */
+const CHECKED_KEY = "tern.checked";
+// A page is ready about 50 ms after its tab opened, and a restore opens the next tab only a little later.
+const COVER_WAIT_MS = 500;
 // Output kept for a page that has not drawn yet. omp's native interface stops by itself after a few frames
 // nobody acknowledged; its plain text interface does not.
 const UNSEEN_OUTPUT_MAX = 4 * 1024 * 1024;
@@ -197,14 +200,19 @@ function embedServer(ctx: vscode.ExtensionContext, log: vscode.LogOutputChannel)
 
 let assets: Promise<string> | undefined;
 
-/** The folder with the pinned Tern assets, downloading them once per window when needed. */
-function ternAssets(storage: vscode.Uri): Promise<string> {
+/** The folder with the pinned Tern assets, downloading them when needed. Files that matched once are hashed again only after they changed. */
+function ternAssets({ globalStorageUri, globalState }: vscode.ExtensionContext): Promise<string> {
+	const root = globalStorageUri.fsPath;
 	assets ??= (async () => {
-		const root = storage.fsPath;
 		const dir = path.join(root, "tern", TERN_VERSION);
+		const stamp = assetStamp(dir);
+		if (stamp && stamp === globalState.get(CHECKED_KEY)) return dir;
 		const ready = await Promise.all(TERN_ASSETS.map((a) => checkAsset(path.join(dir, a.name), a)));
-		if (ready.every((s) => s === "ok")) return dir;
-		return vscode.window.withProgress(
+		if (ready.every((s) => s === "ok")) {
+			void globalState.update(CHECKED_KEY, stamp);
+			return dir;
+		}
+		await vscode.window.withProgress(
 			{ location: vscode.ProgressLocation.Notification, title: `Downloading Tern's renderer ${TERN_VERSION}`, cancellable: true },
 			async (progress, token) => {
 				const abort = new AbortController();
@@ -222,10 +230,12 @@ function ternAssets(storage: vscode.Uri): Promise<string> {
 				});
 			},
 		);
+		void globalState.update(CHECKED_KEY, assetStamp(dir));
+		return dir;
 	})();
 	// A failed or cancelled download is tried again by the next Tern session.
 	assets.then(
-		() => removeOldVersions(storage.fsPath),
+		() => removeOldVersions(root),
 		() => (assets = undefined),
 	);
 	return assets;
@@ -242,6 +252,8 @@ export interface TernLaunch {
 	label: string;
 	/** The tab's title until omp sets one. */
 	title?: string;
+	/** Another tab opens over this one at once. */
+	covered?: boolean;
 }
 
 /** A session drawn by Tern's renderer in an editor tab. */
@@ -255,7 +267,7 @@ export class TernHost implements SessionHost, vscode.Disposable {
 	/** Settles when omp has exited. */
 	private exited: Promise<void> | undefined;
 	private procExited = false;
-	/** What the tab says about an omp that exited with an error. */
+	/** What the tab says about an omp that did not start or exited with an error. */
 	private exitMessage: string | undefined;
 	/** The panel is gone; VS Code throws on most of its members now. */
 	private disposed = false;
@@ -264,6 +276,8 @@ export class TernHost implements SessionHost, vscode.Disposable {
 	private ready = false;
 	/** The page lost its graphics device and is loaded again once the tab shows. */
 	private lost = false;
+	/** The page is there but its tab is hidden: it loads Tern once the tab shows. */
+	private waiting = false;
 	/** How often the page was loaded: VS Code loads it again only when its HTML changes. */
 	private loads = 0;
 	/** The page mounts Tern for an omp that runs already and has none of its interface. */
@@ -274,20 +288,22 @@ export class TernHost implements SessionHost, vscode.Disposable {
 	private missed = false;
 	/** This session's `hello` reply is stored. */
 	private helloStored = false;
-	private pageTimer: NodeJS.Timeout | undefined;
+	private startTimer: NodeJS.Timeout | undefined;
 	private outbox = "";
 	private outTimer: NodeJS.Timeout | undefined;
 	private titleRest = "";
 	private keyboardRest = "";
 	private helloRest = "";
-	/** The width omp has. */
-	private cols = UNSEEN_COLS;
+	/** The size omp has. */
+	private size: { cols: number; rows: number };
+	/** The page has reported its size. */
+	private measured = false;
 	private readonly modes = new TerminalModes();
 	/** The embeds in omp's output, for the page to put frames on. */
 	private readonly embedNames = new EmbedNames();
 	/** omp wants focus reports. */
 	private focusReports = false;
-	/** The page has the keyboard focus; undefined until it says so. */
+	/** The page has the keyboard focus; undefined until it says so, and until then its tab counts. */
 	private focused: boolean | undefined;
 	private readonly decoder = new TextDecoder();
 	private readonly encoder = new TextEncoder();
@@ -316,6 +332,7 @@ export class TernHost implements SessionHost, vscode.Disposable {
 	) {
 		// Not Promise.withResolvers: VS Code 1.90's extension host runs Node 20.
 		this.processId = new Promise((resolve) => (this.resolvePid = resolve));
+		this.size = ctx.globalState.get<{ cols: number; rows: number }>(SIZE_KEY) ?? FIRST_SIZE;
 		const media = vscode.Uri.joinPath(ctx.extensionUri, "media");
 		// A file: URI, like the asset URIs start() hands out: global storage can have another scheme
 		// (vscode-userdata), and a root of another scheme serves nothing (HTTP 401).
@@ -329,12 +346,19 @@ export class TernHost implements SessionHost, vscode.Disposable {
 		this.panel.iconPath = vscode.Uri.joinPath(media, "omp-new-session.svg");
 		this.media = media;
 		this.load();
-		this.pageTimer = setTimeout(() => this.startUnseen(), PAGE_WAIT_MS);
+		// Once the caller listens to this host's events.
+		this.startTimer = setTimeout(() => this.startOmp());
 		this.disposables.push(
 			this.panel.webview.onDidReceiveMessage((m) => this.onMessage(m)),
 			this.panel.onDidDispose(() => this.onPanelDisposed()),
 			this.panel.onDidChangeViewState(() => {
 				if (this.lost && this.panel.visible) this.reload();
+				if (this.waiting && this.panel.visible) {
+					this.waiting = false;
+					void this.start(true);
+				}
+				// No page yet to say so.
+				if (this.focused === undefined) this.reportFocus();
 				if (this.panel.active) this.post({ type: "focus" });
 			}),
 			vscode.window.onDidChangeActiveColorTheme(() => this.post({ type: "theme", theme: themeKind() })),
@@ -348,6 +372,7 @@ export class TernHost implements SessionHost, vscode.Disposable {
 	private load(): void {
 		this.ready = false;
 		this.lost = false;
+		this.waiting = false;
 		this.loads++;
 		this.panel.webview.html = this.html();
 	}
@@ -367,7 +392,7 @@ export class TernHost implements SessionHost, vscode.Disposable {
 <html lang="en" data-load="${this.loads}">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src ${csp} 'wasm-unsafe-eval'; connect-src ${csp} https://raw.githubusercontent.com; style-src ${csp} 'unsafe-inline'; img-src ${csp} data: blob:; font-src ${csp} data:; frame-src http: https:;">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src ${csp} 'wasm-unsafe-eval'; connect-src ${csp} http://127.0.0.1:* https://raw.githubusercontent.com; style-src ${csp} 'unsafe-inline'; img-src ${csp} data: blob:; font-src ${csp} data:; frame-src http: https:;">
 <style>
 html { scrollbar-color: auto; }
 html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: var(--vscode-editor-background); }
@@ -434,7 +459,9 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 		switch (m.type) {
 			case "ready":
 				this.ready = true;
-				void this.start();
+				// Tern takes about 200 MB and up to a second in each tab. A restore opens many that nobody may look at.
+				if (this.launch.covered) setTimeout(() => this.startInView(), COVER_WAIT_MS);
+				else this.startInView();
 				break;
 			case "mounting":
 				// The page takes output from here on. The first one gets all that omp wrote before it. A later one
@@ -452,6 +479,7 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 			case "mounted":
 				if (this.remounting && !this.procExited) this.proc?.write(LOST_MESSAGE);
 				this.remounting = false;
+				this.failed = false;
 				if (this.exitMessage) this.post({ type: "exited", message: this.exitMessage });
 				break;
 			case "lost":
@@ -462,8 +490,7 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 				break;
 			case "noAdapter":
 				this.log.warn(`[${this.launch.label}] WebGPU finds no graphics adapter; the page keeps looking`);
-				// A running omp goes on behind the message. Without one the session counts as failed until Tern draws.
-				if (!this.proc) this.fail();
+				// omp goes on behind the message.
 				break;
 			case "restartGraphics":
 				void this.restartGraphics();
@@ -489,10 +516,11 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 				if (typeof m.url === "string") void this.openLink(m.url);
 				break;
 			case "failed":
-				// omp has not started, or runs unseen until the user reopens it elsewhere or closes the tab.
+				// omp runs unseen until the user reopens it elsewhere or closes the tab.
 				this.log.error(`[${this.launch.label}] Tern could not draw this session: ${String(m.message)}`);
-				// The assets may have gone since this window checked them (another window removed an old version).
+				// The assets may have gone or broken since they were checked (another window removed an old version).
 				assets = undefined;
+				void this.ctx.globalState.update(CHECKED_KEY, undefined);
 				this.fail();
 				break;
 			case "reopen":
@@ -524,10 +552,17 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 		}
 	}
 
-	private async start(): Promise<void> {
+	private startInView(): void {
+		if (this.disposed) return;
+		if (this.panel.visible) void this.start();
+		else this.waiting = true;
+	}
+
+	/** Has the page load Tern. `shown`: it waited for its tab to show. */
+	private async start(shown = false): Promise<void> {
 		let dir: string;
 		try {
-			dir = await ternAssets(this.ctx.globalStorageUri);
+			dir = await ternAssets(this.ctx);
 		} catch (err) {
 			const reason = err instanceof Error && err.name === "AbortError" ? "The download was cancelled." : String(err instanceof Error ? err.message : err);
 			this.log.error(`[${this.launch.label}] Tern's renderer is not available: ${reason}`);
@@ -536,8 +571,18 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 			return;
 		}
 		const webview = this.panel.webview;
-		const [glue, wasm] = TERN_ASSETS.map((a) => webview.asWebviewUri(vscode.Uri.file(path.join(dir, a.name))).toString());
-		this.post({ type: "start", glue, wasm, theme: themeKind(), chords: this.chords(), chat: this.chat() });
+		const files = TERN_ASSETS.map((a) => path.join(dir, a.name));
+		const [glue, wasm] = files.map((f) => webview.asWebviewUri(vscode.Uri.file(f)).toString());
+		// VS Code hands a webview its files at about 250 MB/s, half a second for the module. This computer's own
+		// network takes half of that. In a remote window it would be the other computer's.
+		let near: string | undefined;
+		if (vscode.env.remoteName === undefined) {
+			near = await embedServer(this.ctx, this.log).share(files[1]).catch((err) => {
+				this.log.warn(`[${this.launch.label}] cannot serve Tern's module; VS Code hands it over instead: ${err}`);
+				return undefined;
+			});
+		}
+		this.post({ type: "start", glue, wasm, near, shown, theme: themeKind(), chords: this.chords(), chat: this.chat() });
 	}
 
 	private fail(): void {
@@ -546,39 +591,32 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 		this.failure.fire();
 	}
 
-	/** Starts omp at the grid size Tern reports first, and resizes it after. */
 	private resize(cols: number, rows: number): void {
 		if (!(cols > 0 && rows > 0)) return;
-		this.cols = cols;
-		if (!this.proc) this.startOmp(cols, rows);
-		else if (!this.procExited) this.proc.resize(cols, rows);
+		if (cols !== this.size.cols || rows !== this.size.rows) {
+			this.size = { cols, rows };
+			if (!this.procExited) this.proc?.resize(cols, rows);
+		}
+		// The first size only: a window dragged wider reports hundreds.
+		if (!this.measured) void this.ctx.globalState.update(SIZE_KEY, this.size);
+		this.measured = true;
 	}
 
-	/** Tern has not drawn in time: omp starts without it. */
-	private startUnseen(): void {
-		const page = this.failed ? "it cannot draw" : this.ready ? "its page loaded" : "its page has not loaded";
-		this.log.warn(`[${this.launch.label}] Tern reported no size within ${PAGE_WAIT_MS / 1000} s (${page}); starting omp without it`);
-		this.startOmp(UNSEEN_COLS, UNSEEN_ROWS);
-	}
-
-	private startOmp(cols: number, rows: number): void {
-		clearTimeout(this.pageTimer);
-		if (this.disposed) return;
+	private startOmp(): void {
 		const { file, args, cwd, env, label } = this.launch;
 		let proc: Pty;
 		try {
 			// Without a folder, the home folder, as a VS Code terminal does; node-pty would take VS Code's install folder.
 			const where = cwd && fs.existsSync(cwd) ? cwd : os.homedir();
-			proc = this.pty.spawn(file, args, { name: "xterm-256color", cols, rows, cwd: where, env, useConptyDll: true });
+			proc = this.pty.spawn(file, args, { name: "xterm-256color", ...this.size, cwd: where, env, useConptyDll: true });
 		} catch (err) {
 			this.log.error(`[${label}] could not start ${file}: ${err}`);
 			this.fail();
-			this.post({ type: "exited", message: `omp could not start: ${err instanceof Error ? err.message : String(err)}` });
+			// The page is still loading; it gets this once it has mounted.
+			this.exitMessage = `omp could not start: ${err instanceof Error ? err.message : String(err)}`;
 			return;
 		}
 		this.proc = proc;
-		// Tern draws after all: an adapter turned up.
-		this.failed = false;
 		// On Windows the pid reads 0 until the pseudoconsole connected.
 		const notePid = () => {
 			if (proc.pid) this.resolvePid(proc.pid);
@@ -605,7 +643,7 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 	}
 
 	private reportFocus(): void {
-		if (this.focusReports && this.focused !== undefined && !this.procExited) this.proc?.write(this.focused ? FOCUS_IN : FOCUS_OUT);
+		if (this.focusReports && !this.procExited) this.proc?.write((this.focused ?? this.panel.active) ? FOCUS_IN : FOCUS_OUT);
 	}
 
 	private rememberHello(text: string): void {
@@ -620,7 +658,7 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 	private answerHello(): void {
 		const kept = this.ctx.globalState.get<{ version: string; reply: string }>(HELLO_KEY);
 		const reply = kept?.version === TERN_VERSION ? kept.reply : TERN_HELLO;
-		this.proc?.write(helloReply(reply, this.cols, themeKind() === "dark"));
+		this.proc?.write(helloReply(reply, this.size.cols, themeKind() === "dark"));
 	}
 
 	private output(data: string): void {
@@ -676,7 +714,7 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 	}
 
 	private onPanelDisposed(): void {
-		clearTimeout(this.pageTimer);
+		clearTimeout(this.startTimer);
 		this.disposed = true;
 		this.ready = false;
 		if (this.proc && !this.procExited) this.proc.kill();
@@ -741,12 +779,7 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 		}
 	}
 
-	/** The process this host started, while it runs. */
-	get pid(): number | undefined {
-		return this.procExited ? undefined : this.proc?.pid || undefined;
-	}
-
-	/** omp was started; false while Tern loads and when it could not draw the session. */
+	/** omp was started; false when it could not be. */
 	get started(): boolean {
 		return this.proc !== undefined;
 	}

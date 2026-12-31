@@ -19,11 +19,10 @@ const STATE_KEY = "omp.openSessions";
 // Window close can surface as a non-shutdown exit before the extension host stops.
 // Removal waits this long so a closing window never forgets its sessions.
 const CLOSE_GRACE_MS = 1500;
-// Restore waits this long for each terminal's process before opening the next. A focused
-// editor terminal spawns within a few hundred ms; one that does not should not hold up the rest.
+// Restore waits this long for each session's process before opening the next. A focused editor
+// terminal spawns within a few hundred ms and a Tern tab's omp at once; one that does not should not
+// hold up the rest.
 const SPAWN_WAIT_MS = 2000;
-// A Tern tab starts omp once its renderer has loaded and measured the tab, about a second.
-const TERN_SPAWN_WAIT_MS = 20_000;
 // omp reports its session a second or two after it starts, but an overloaded machine has
 // taken over 15 seconds. Silence past this means the hook did not load or omp is stuck.
 const REPORT_TIMEOUT_MS = 60_000;
@@ -136,6 +135,8 @@ export interface LaunchOptions {
 	args?: readonly string[];
 	/** Environment added over `omp.env`. */
 	env?: Readonly<Record<string, string>>;
+	/** Another tab opens over this one at once, so a Tern tab does not load Tern yet. */
+	covered?: boolean;
 }
 
 function fileExists(file: string): boolean {
@@ -225,6 +226,9 @@ export class SessionTracker implements vscode.Disposable {
 	) {}
 
 	async start(): Promise<void> {
+		// Before anything waits: the user can open a session meanwhile, whose save() would drop these.
+		const stored = this.ctx.workspaceState.get<SavedSession[]>(STATE_KEY) ?? [];
+		this.restoring = true;
 		const dir = terminalMapDir();
 		fs.mkdirSync(dir, { recursive: true });
 		this.disposables.push(
@@ -240,7 +244,6 @@ export class SessionTracker implements vscode.Disposable {
 		// Terminals survive an extension host restart; re-adopt ours before restoring. A Tern
 		// session's omp ran in the old extension host, so it is gone and restores like the rest.
 		await Promise.all(vscode.window.terminals.map((t) => this.notePid(t)));
-		const stored = this.ctx.workspaceState.get<SavedSession[]>(STATE_KEY) ?? [];
 		for (const terminal of vscode.window.terminals) {
 			const key = envKey(terminal);
 			if (!key) continue;
@@ -258,6 +261,7 @@ export class SessionTracker implements vscode.Disposable {
 		const mode = vscode.workspace.getConfiguration("omp").get<string>("restoreOnStartup", "always");
 		if (mode === "always") await this.restore(toRestore);
 		else if (mode === "ask" && toRestore.length) this.askRestore(toRestore);
+		this.restoring = false;
 		this.save();
 		this.changed.fire();
 	}
@@ -485,7 +489,7 @@ export class SessionTracker implements vscode.Disposable {
 		} catch (err) {
 			this.log.warn(`[${key.slice(0, 8)}] could not write the omp settings for Tern sessions, so the mouse wheel may not scroll: ${err}`);
 		}
-		return new TernHost(this.ctx, pty, { file: ompExecutable(), args: ternArgs, cwd: opts.cwd, env: full, preserveFocus: opts.preserveFocus, label: key.slice(0, 8), title }, this.log);
+		return new TernHost(this.ctx, pty, { file: ompExecutable(), args: ternArgs, cwd: opts.cwd, env: full, preserveFocus: opts.preserveFocus, label: key.slice(0, 8), title, covered: opts.covered }, this.log);
 	}
 
 	/**
@@ -508,20 +512,19 @@ export class SessionTracker implements vscode.Disposable {
 
 	// Launches one at a time: VS Code defers spawning a terminal until its editor is
 	// laid out, and a burst of hidden editor terminals at startup can come up blank.
-	// Each restored tab takes focus in turn so it spawns before the next opens.
+	// Each restored tab takes focus in turn so it spawns before the next opens. A Tern tab the next
+	// one hides loads Tern only when the user looks at it.
 	private async restore(sessions: SavedSession[]): Promise<void> {
 		this.restoring = true;
 		// Sessions come back here after VS Code closed or crashed, which can cut a turn off mid-run.
 		const continueTurns = vscode.workspace.getConfiguration("omp").get<boolean>("restoreContinuesTurns", false);
 		try {
-			for (const s of sessions) {
+			for (const [n, s] of sessions.entries()) {
 				// A session may have been opened by hand while the "ask" prompt waited.
 				if (this.openSessions().has(normPath(s.sessionFile))) continue;
-				const host = this.launch({ cwd: s.cwd, sessionFile: s.sessionFile, renderer: s.renderer ?? "terminal" }, continueTurns);
-				const wait = host.renderer === "tern" ? TERN_SPAWN_WAIT_MS : SPAWN_WAIT_MS;
-				// A Tern tab that could not draw settles at once and has logged why.
-				const settled = await Promise.race([host.processId.then(() => true), sleep(wait).then(() => false)]);
-				if (!settled) this.log.warn(`No process ${wait}ms after restoring ${s.sessionFile}; restoring the next session`);
+				const host = this.launch({ cwd: s.cwd, sessionFile: s.sessionFile, renderer: s.renderer ?? "terminal", covered: n < sessions.length - 1 }, continueTurns);
+				const settled = await Promise.race([host.processId.then(() => true), sleep(SPAWN_WAIT_MS).then(() => false)]);
+				if (!settled) this.log.warn(`No process ${SPAWN_WAIT_MS}ms after restoring ${s.sessionFile}; restoring the next session`);
 			}
 		} finally {
 			this.restoring = false;
@@ -547,7 +550,7 @@ export class SessionTracker implements vscode.Disposable {
 		const timer = setTimeout(() => {
 			this.reportTimers.delete(timer);
 			const alive = this.tracked.includes(entry) && !this.pendingClose.has(entry);
-			// A Tern tab that could not draw never started omp; the tab itself says why.
+			// The tab itself says why omp could not start.
 			const failed = entry.host instanceof TernHost && !entry.host.started;
 			if (!alive || entry.reported || failed) return;
 			const id = entry.key.slice(0, 8);
@@ -723,9 +726,7 @@ export class SessionTracker implements vscode.Disposable {
 
 	private hostPidOf(entry: Tracked): number | undefined {
 		if (entry.hostPid !== undefined) return entry.hostPid;
-		if (entry.host instanceof TerminalHost) return this.pids.get(entry.host.terminal);
-		// A Tern tab that first found no graphics adapter starts omp after its `processId` settled.
-		return entry.host instanceof TernHost ? entry.host.pid : undefined;
+		return entry.host instanceof TerminalHost ? this.pids.get(entry.host.terminal) : undefined;
 	}
 
 	/** Notices omps that died without a word: killed, crashed, or gone with their launcher. */

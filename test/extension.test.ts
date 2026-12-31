@@ -159,7 +159,8 @@ async function start() {
 		asAbsolutePath: (p: string) => p,
 		workspaceState: memento(workspaceState),
 		globalState: memento(new Map()),
-		globalStorageUri: { fsPath: root },
+		globalStorageUri: { fsPath: path.join(root, `storage-${count}`) },
+		extension: { packageJSON: { version: "1.0.0" } },
 	} as unknown as vscode.ExtensionContext);
 	let items: Row[] = [];
 	const posts = new vscode.EventEmitter<void>();
