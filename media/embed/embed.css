@@ -7,8 +7,37 @@ body { position: relative; height: 100%; margin: 0; overflow: hidden; display: f
 .message p { margin: 0; padding: 16px; overflow-wrap: anywhere; }
 
 .video > video { flex: 1; width: 100%; min-height: 0; background: #000; outline: none; }
-.audio { justify-content: center; }
-.audio > audio { width: 100%; height: 54px; outline: none; }
+.audio { flex-direction: row; align-items: center; }
+.audio > audio { flex: 1; min-width: 0; height: 54px; outline: none; }
+.tools { display: flex; gap: 4px; }
+.audio .tools { padding: 0 8px; }
+.video .tools { position: absolute; inset: 8px 8px auto auto; opacity: 0; transition: opacity 0.15s; }
+.video:hover .tools, .video.paused .tools, .video .tools:focus-within { opacity: 1; }
+.video .tools button { border-color: transparent; background: rgb(0 0 0 / 70%); color: #fff; }
+.video .tools button:hover { background: rgb(60 60 60 / 90%); }
+
+/* notes.js */
+.marks { position: absolute; inset: 0; z-index: 1; cursor: crosshair; touch-action: none; }
+.spot { position: absolute; box-sizing: border-box; width: 18px; height: 18px; translate: -50% -50%; border: 2px solid #fff; border-radius: 50%; background: var(--accent, #3794ff); box-shadow: 0 0 0 1px #000; pointer-events: none; }
+.spot.area { translate: none; border-radius: 2px; background: rgb(255 255 255 / 15%); box-shadow: 0 0 0 1px #000, inset 0 0 0 1px #000; }
+.remark { position: absolute; inset: auto 0 0; z-index: 2; box-sizing: border-box; height: 39px; display: flex; align-items: center; gap: 8px; margin: 0; padding: 0 8px; background: var(--bg, #1e1e1e); border-top: 1px solid var(--border, #444); }
+.video.noting { box-sizing: border-box; padding-bottom: 39px; }
+.video.noting .tools { display: none; }
+.audio .remark { top: 0; height: auto; border: 0; }
+.remark input { flex: 1; min-width: 0; font: inherit; padding: 3px 8px; border: 1px solid var(--border, #444); border-radius: 2px; color: inherit; background: transparent; outline: none; }
+.remark input:focus { border-color: var(--accent, #3794ff); }
+.flash { position: absolute; inset: 8px auto auto 8px; z-index: 3; max-width: calc(100% - 32px); margin: 0; padding: 4px 8px; border-radius: 4px; background: var(--bg, #1e1e1e); border: 1px solid var(--border, #444); pointer-events: none; }
+
+.set main { position: relative; flex: 1; min-height: 0; background: #000; cursor: zoom-in; outline: none; }
+.set.big main { cursor: zoom-out; }
+.set main img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.strip { position: relative; flex: none; box-sizing: border-box; height: 64px; display: flex; gap: 4px; padding: 4px; overflow: auto hidden; scrollbar-width: none; }
+.strip button { flex: none; padding: 0; border: 2px solid transparent; overflow: hidden; }
+.strip img { display: block; height: 52px; min-width: 24px; max-width: 120px; object-fit: cover; }
+.strip [aria-current="true"] { border-color: var(--accent, #3794ff); }
+.strip .picked { box-shadow: inset 0 -4px var(--picked, #3fb950); background: var(--picked, #3fb950); padding-bottom: 4px; }
+.strip .picked img { height: 48px; }
+.set nav output { flex: 1; min-width: 0; white-space: pre; overflow: hidden; text-overflow: ellipsis; }
 .note { position: absolute; inset: 8px 8px auto; width: fit-content; max-width: calc(100% - 32px); margin: 0; padding: 4px 8px; border-radius: 4px; background: var(--bg, #1e1e1e); border: 1px solid var(--border, #444); pointer-events: none; }
 .audio .note { inset: 2px 8px auto; padding: 0 6px; font-size: 11px; }
 
@@ -25,10 +54,10 @@ body { position: relative; height: 100%; margin: 0; overflow: hidden; display: f
 .slider .handle { display: block; position: absolute; inset: 0 auto 0 var(--at, 50%); width: 2px; margin-left: -1px; background: #fff; box-shadow: 0 0 4px rgb(0 0 0 / 80%); pointer-events: none; }
 .slider .handle::after { content: "↔"; position: absolute; top: 50%; left: 50%; translate: -50% -50%; padding: 2px 8px; border-radius: 12px; background: #fff; color: #000; }
 
-.compare nav { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-top: 1px solid var(--border, #444); }
+nav { box-sizing: border-box; height: 39px; flex: none; display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-top: 1px solid var(--border, #444); }
 .compare nav input { flex: 1; min-width: 40px; accent-color: var(--accent, #3794ff); }
-.compare nav output { font-variant-numeric: tabular-nums; }
+.compare nav output { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .compare nav .end { margin-left: auto; }
-button { font: inherit; padding: 2px 10px; border: 1px solid var(--border, #444); border-radius: 2px; color: inherit; background: transparent; cursor: pointer; }
+button { font: inherit; white-space: nowrap; padding: 2px 10px; border: 1px solid var(--border, #444); border-radius: 2px; color: inherit; background: transparent; cursor: pointer; }
 button:hover { background: var(--hover, rgb(128 128 128 / 20%)); }
 button:focus-visible { outline: 1px solid var(--accent, #3794ff); outline-offset: 1px; }

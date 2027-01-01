@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.19.0
+
+- **A long chat showed nothing in a Tern tab** after it was restored or resumed. 0.18.3 brought this fault; it is fixed.
+- **Write notes on what a reply shows.** A video, a sound, a comparison and a picture have a **Note** button (or press `N`). The clip stops, you type, and `Enter` adds a line to your message, such as `out/clip.mp4 at 1:06.20 (frame 1986): too dark`. Click or drag on the picture first to mark a place. You send the message when you are done. `Enter` without text adds only the file and time, and you go on in the message.
+- **Sets of pictures.** A reply can show many pictures in one box, one at a time with a row of small ones. `←` and `→` go through them, and **Pick** (or `P`) writes your choice into the message.
+- **⤢** (or `F`) lets a video or picture fill the tab. `Esc` puts it back.
+
 ## 0.18.3
 
 - Pictures from your computer show everywhere in a reply of a Tern session: side by side in columns, in tables and lists, and as Markdown pictures (`![](shot.png)`). Until now only a picture on a line of its own showed, and the others were a small label with their name.

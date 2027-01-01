@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as vscode from "vscode";
-import { EmbedNames, type EmbedTheme, EmbedServer, MarkdownPictures } from "./embeds";
+import { Draft, EmbedNames, type EmbedTheme, EmbedServer, inPieces, MarkdownPictures, noteLine, WholeMessages } from "./embeds";
 import type { SessionHost } from "./hosts";
 import type { Pty, PtyOptions } from "./pty";
 import { restartGpuProcess } from "./gpuProcess";
@@ -17,6 +17,8 @@ import { TerminalModes } from "./ternModes";
 export const TERN_VIEW_TYPE = "omp.tern";
 // Batches pty output for this long before posting it, so a burst is one message.
 const OUTPUT_BATCH_MS = 4;
+// omp shows a note in its input box within this time, or did not take it: a question can have the keyboard.
+const NOTE_WAIT_MS = 2000;
 // How long close() waits for omp to exit after its pseudoterminal closed.
 const EXIT_WAIT_MS = 5000;
 // omp starts with the tab, beside the page, which takes from one second to over a minute to draw. It starts at
@@ -290,6 +292,9 @@ export class TernHost implements SessionHost, vscode.Disposable {
 	private helloStored = false;
 	private startTimer: NodeJS.Timeout | undefined;
 	private outbox = "";
+	private messages = new WholeMessages();
+	/** Whole messages of omp, while the files of their embeds are measured. */
+	private whole = "";
 	private outTimer: NodeJS.Timeout | undefined;
 	private titleRest = "";
 	private keyboardRest = "";
@@ -301,6 +306,10 @@ export class TernHost implements SessionHost, vscode.Disposable {
 	private readonly modes = new TerminalModes();
 	/** The embeds in omp's output, for the page to put frames on. */
 	private readonly embedNames = new EmbedNames();
+	/** The text in omp's input box. */
+	private readonly draft = new Draft();
+	/** One note of an embed at a time. */
+	private notes: Promise<unknown> = Promise.resolve();
 	private readonly pictures = new MarkdownPictures((src) => embedServer(this.ctx, this.log).picture(src, this.folder));
 	/** Output waits until the files of new embeds are measured: Tern takes a box's size only with the box. */
 	private measuring = false;
@@ -406,7 +415,9 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 #embeds iframe { position: absolute; border: 0; border-radius: 8px; background: var(--vscode-editor-background); pointer-events: auto; }
 #embeds iframe.chat { pointer-events: none; }
 #embeds iframe.gone { display: none; }
-#embeds.lost iframe:not(.docked) { visibility: hidden; }
+/* Fills the tab until Escape. */
+#embeds iframe.big { left: 0 !important; top: 0 !important; width: 100% !important; height: 100% !important; z-index: 1; border-radius: 0; }
+#embeds.lost iframe:not(.docked, .big) { visibility: hidden; }
 #embeds iframe.docked { left: auto !important; top: 38px !important; right: 12px; box-sizing: border-box; width: min(400px, 60vw) !important; height: auto !important; aspect-ratio: 16 / 9; border-radius: 0; border: 1px solid var(--vscode-editorWidget-border, transparent); border-top: 0; }
 #embeds iframe.docked.sound { aspect-ratio: auto; height: 72px !important; }
 #dock { position: fixed; top: 12px; right: 12px; box-sizing: border-box; width: min(400px, 60vw); height: 26px; display: flex; align-items: center; gap: 8px; padding: 0 4px 0 8px;
@@ -475,7 +486,8 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 				this.shown = true;
 				if (!this.remounting) this.flush();
 				else {
-					this.outbox = "";
+					this.outbox = this.whole = "";
+					this.messages = new WholeMessages();
 					this.post({ type: "output", data: this.encoder.encode(this.modes.replay()) });
 				}
 				break;
@@ -515,6 +527,12 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 			case "embed":
 				void this.embed(m.id, String(m.url), (m.theme ?? {}) as EmbedTheme);
 				break;
+			case "note": {
+				const line = noteLine(String(m.text));
+				const open = m.open === true;
+				this.notes = this.notes.then(async () => this.post({ type: "noted", id: m.id, open, ok: await this.note(line, open) }));
+				break;
+			}
 			case "openUrl":
 				if (typeof m.url === "string") void this.openLink(m.url);
 				break;
@@ -548,6 +566,21 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 		} catch (err) {
 			this.log.error(`[${this.launch.label}] cannot show ${url}: ${err}`);
 		}
+	}
+
+	/** Adds a note the user made on an embed to the text in omp's input box, or to the clipboard when omp does not take it. */
+	private async note(line: string, open: boolean): Promise<boolean> {
+		const text = this.draft.placed(line, open);
+		if (text !== undefined && this.proc && !this.procExited) {
+			this.proc.write(pasteLineBreaks(`\x1b[200~${text}\x1b[201~`));
+			for (const until = Date.now() + NOTE_WAIT_MS; Date.now() < until; ) {
+				await new Promise((resolve) => setTimeout(resolve, 30));
+				if (this.draft.has(line.trim())) return true;
+			}
+		}
+		this.log.warn(`[${this.launch.label}] omp's input box did not take a note; it is on the clipboard`);
+		await vscode.env.clipboard.writeText(line);
+		return false;
 	}
 
 	private async restartGraphics(): Promise<void> {
@@ -703,8 +736,11 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 	private flush(): void {
 		clearTimeout(this.outTimer);
 		this.outTimer = undefined;
-		if (!this.outbox || !this.shown || this.measuring) return;
-		const unmeasured = this.embedNames.unmeasured(this.outbox);
+		if (!this.shown || this.measuring) return;
+		this.whole += this.messages.read(this.outbox, this.procExited);
+		this.outbox = "";
+		if (!this.whole) return;
+		const unmeasured = this.embedNames.unmeasured(this.whole);
 		if (unmeasured.length) {
 			this.measuring = true;
 			void this.measure(unmeasured).then(() => {
@@ -713,10 +749,11 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 			});
 			return;
 		}
-		const { text, rest, added } = this.embedNames.read(this.outbox, this.procExited);
-		this.outbox = rest;
+		const { text, added } = this.embedNames.read(this.whole);
+		this.whole = "";
 		if (added.length) this.post({ type: "embeds", addresses: added });
-		if (text) this.post({ type: "output", data: this.encoder.encode(this.pictures.read(text)) });
+		this.draft.read(text);
+		this.post({ type: "output", data: this.encoder.encode(inPieces(this.pictures.read(text))) });
 	}
 
 	private async measure(urls: string[]): Promise<void> {

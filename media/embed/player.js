@@ -58,7 +58,32 @@ const info = fetch("info")
 		return i;
 	});
 
-window.addEventListener("focus", () => media.focus());
+/** @type {number | null | undefined} */
+let fps;
+void info.then((i) => (fps = i.fps?.[0]));
+const shownTime = frameTime(media);
+takeNotes({
+	bar: /** @type {HTMLElement} */ (document.querySelector(".tools")),
+	where: () => `${quoted(names[0])} ${moment(shownTime(), fps)}`,
+	at: media instanceof HTMLVideoElement ? () => media : undefined,
+	hold: () => {
+		const played = !media.paused;
+		media.pause();
+		// They would cover what is at the bottom of the picture.
+		media.controls = media instanceof HTMLAudioElement;
+		return () => {
+			media.controls = true;
+			if (played) void media.play().catch(() => {});
+		};
+	},
+});
+document.body.classList.add("paused");
+media.addEventListener("playing", () => document.body.classList.remove("paused"));
+media.addEventListener("pause", () => document.body.classList.add("paused"));
+
+window.addEventListener("focus", () => {
+	if (document.activeElement === document.body) media.focus();
+});
 window.addEventListener("message", (e) => {
 	if (e.source === parent && e.data?.omp === "pause") media.pause();
 });

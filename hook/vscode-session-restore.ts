@@ -154,7 +154,8 @@ const EMBEDS = `# Embeds in this chat
 An \`<iframe src="…" title="…"></iframe>\` alone on its line also shows local files. The path is relative to the working directory, with spaces as they are. All of these need \`<iframe>\`; \`<img>\` shows only a plain picture:
 - Video and audio play: \`<iframe src="out/my clip.mp4" title="…"></iframe>\`, or \`voice.mp3\`. \`#t=83\` or \`#t=1:23\` after the name opens at that moment, \`#t=83,95\` plays only that part. Pointing out moments in a video? One embed per moment.
 - Two pictures or two videos under a slider: \`<iframe src="before.png?vs=after.png" title="…"></iframe>\`.
-- A video or a comparison gets a box of its own shape.
+- Pictures to choose from or to go through: \`<iframe src="looks/*.webp" title="…"></iframe>\`, or \`src="a.png?set=b.png|c.png"\`. They show one at a time with a row of small ones; the user's choice arrives in his message as \`Pick: looks/b.webp\`. One picture works too, and \`<img>\` is enough when there is nothing to choose or comment.
+- The user can write notes on all of these. They arrive in his message as \`out/clip.mp4 at 1:06.20 (frame 1986), spot 640,360 in 1280x720: text\`; spots and areas are pixels of that file.
 - An \`<iframe>\` works only at the top level of a reply: inside \`:::columns\` or another \`:::\` block it shows as text. Pictures (\`<img>\`) from this computer show there too, so use columns for pictures side by side.
 - HTML files run their scripts. They have no storage and cannot fetch other local files: put the data into the page.
 Embed a file the user should see or hear now; otherwise name its path.`;

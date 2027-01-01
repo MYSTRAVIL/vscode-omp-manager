@@ -239,7 +239,8 @@ function watchDevices() {
 /**
  * `spot`: where Tern last said it is. `at`: where it shows now, and what covers it there. `chat`: the wheel scrolls the chat and a click only
  * gives it the keyboard, until it has it.
- * @typedef {{ name: string, id: number, url: string, frame: HTMLIFrameElement, media: boolean, sound: boolean, chat: boolean, playing: boolean, t: number, spot?: Spot, at?: { box: DOMRect, holes: DOMRect[] } }} Embed
+ * `own`: a page of media/embed/.
+ * @typedef {{ name: string, id: number, url: string, frame: HTMLIFrameElement, own: boolean, media: boolean, sound: boolean, chat: boolean, playing: boolean, t: number, spot?: Spot, at?: { box: DOMRect, holes: DOMRect[] } }} Embed
  */
 /** `whole`: the box. `bounds`: the part of the page it can show in. `covers`: what Tern draws over the chat. @typedef {{ whole: DOMRect, bounds: DOMRect, covers: DOMRect[] }} Spot */
 /** The address of each embed by its caption, from the host. @type {Map<string, string>} */
@@ -257,6 +258,8 @@ const layer = /** @type {HTMLElement} */ (document.getElementById("embeds"));
 const dock = /** @type {HTMLElement} */ (document.getElementById("dock"));
 /** The embed that plays in the corner. @type {Embed | undefined} */
 let docked;
+/** The embed that fills the tab. @type {Embed | undefined} */
+let big;
 
 const pause = (/** @type {Embed} */ embed) => embed.frame.contentWindow?.postMessage({ omp: "pause" }, "*");
 /** @type {HTMLElement} */ (dock.querySelector("button")).addEventListener("click", () => {
@@ -274,7 +277,7 @@ const themeColor = (/** @type {string} */ name) => getComputedStyle(document.doc
 function openEmbed(name, url) {
 	for (const old of [...embeds.values()]) {
 		if (embeds.size < MAX_FRAMES) break;
-		if (old.at || old.playing) continue;
+		if (old.at || old.playing || old === big) continue;
 		if (old.media) stoppedAt.set(old.url, old.t);
 		old.frame.remove();
 		embeds.delete(old.name);
@@ -284,7 +287,7 @@ function openEmbed(name, url) {
 	frame.allow = "autoplay; clipboard-write";
 	frame.referrerPolicy = "no-referrer";
 	const local = /^file:/i.test(url);
-	const embed = { name, id: ++embedIds, url, frame, media: false, sound: false, chat: !local, playing: false, t: 0 };
+	const embed = { name, id: ++embedIds, url, frame, own: false, media: false, sound: false, chat: !local, playing: false, t: 0 };
 	// A local page gets an origin of its own, so it reaches neither this page nor other embeds. A web page keeps
 	// the origin it has, which is not ours.
 	frame.setAttribute("sandbox", local ? "allow-scripts allow-forms" : "allow-scripts allow-forms allow-same-origin");
@@ -303,12 +306,13 @@ function openEmbed(name, url) {
 	return embed;
 }
 
-/** The host serves a local embed. @param {{ id: number, src: string, media: boolean, sound: boolean }} m */
+/** The host serves a local embed. @param {{ id: number, src: string, media: boolean, sound: boolean, own: boolean }} m */
 function embedServed(m) {
 	const embed = [...embeds.values()].find((e) => e.id === m.id);
 	if (!embed) return;
 	embed.media = m.media;
 	embed.sound = m.sound;
+	embed.own = m.own;
 	const t = stoppedAt.get(embed.url);
 	embed.frame.src = m.src + (t ? `#t=${t.toFixed(2)}` : (/#.*$/s.exec(embed.url)?.[0] ?? ""));
 }
@@ -375,7 +379,7 @@ function showEmbeds() {
 		if (embed.spot) placeEmbed(embed, embed.spot);
 		else embed.at = undefined;
 	}
-	const plays = [...embeds.values()].find((e) => e.playing && !e.at);
+	const plays = [...embeds.values()].find((e) => e.playing && !e.at && e !== big);
 	if (docked !== plays) {
 		docked = plays;
 		dock.hidden = !plays;
@@ -383,8 +387,8 @@ function showEmbeds() {
 	}
 	for (const embed of embeds.values()) {
 		// Only styles change: a frame put elsewhere in the page would load again.
-		embed.frame.className = embed.at ? (embed.chat ? "chat" : "") : embed === docked ? `docked${embed.sound ? " sound" : ""}` : "gone";
-		if (!embed.at) embed.frame.style.clipPath = "";
+		embed.frame.className = embed === big ? "big" : embed.at ? (embed.chat ? "chat" : "") : embed === docked ? `docked${embed.sound ? " sound" : ""}` : "gone";
+		if (!embed.at || embed === big) embed.frame.style.clipPath = "";
 	}
 }
 
@@ -577,12 +581,37 @@ function cut(box, holes) {
 new MutationObserver(() => findEmbeds()).observe(stage, { subtree: true, childList: true, attributes: true, attributeFilter: ["style", "aria-label"] });
 window.addEventListener("resize", () => findEmbeds());
 
+/** Fills the tab with an embed, or puts it back. @param {Embed | undefined} embed */
+function enlarge(embed) {
+	const before = big;
+	big = embed;
+	for (const e of new Set([before, embed])) e?.frame.contentWindow?.postMessage({ omp: "big", on: e === big }, "*");
+	showEmbeds();
+}
+
+/** The host took a note, or put it on the clipboard. @param {{ id: number, ok: boolean, open: boolean }} m */
+function noted(m) {
+	const embed = [...embeds.values()].find((e) => e.id === m.id);
+	embed?.frame.contentWindow?.postMessage({ omp: "noted", ok: m.ok }, "*");
+	// The user writes the rest of it in the input box.
+	if (!m.open || !m.ok) return;
+	if (big) enlarge(undefined);
+	canvas.focus();
+	focus();
+}
+
 /** A message from a frame: one of our pages (media/embed/). @param {Embed} embed @param {any} m */
 function fromEmbed(embed, m) {
 	if (m?.omp === "leave") {
+		if (embed === big) return enlarge(undefined);
 		canvas.focus();
 		focus();
+	} else if (m?.omp === "big" && embed.own) {
+		enlarge(embed === big ? undefined : embed);
+	} else if (m?.omp === "note" && embed.own) {
+		post({ type: "note", id: embed.id, text: String(m.text), open: m.open === true });
 	} else if (m?.omp === "wheel") {
+		if (embed === big) return;
 		const at = embed.frame.getBoundingClientRect();
 		canvas.dispatchEvent(new WheelEvent("wheel", { deltaX: Number(m.dx) || 0, deltaY: Number(m.dy) || 0, deltaMode: Number(m.mode) || 0, shiftKey: m.shift === true, clientX: at.left + (Number(m.x) || 0), clientY: at.top + (Number(m.y) || 0), bubbles: true, cancelable: true }));
 	} else if (m?.omp === "media" && embed.media) {
@@ -728,6 +757,9 @@ window.addEventListener("message", (e) => {
 			break;
 		case "embedServed":
 			embedServed(m);
+			break;
+		case "noted":
+			noted(m);
 			break;
 		case "theme":
 			surface?.setTheme(m.theme);

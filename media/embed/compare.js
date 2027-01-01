@@ -6,16 +6,6 @@ const stage = /** @type {HTMLElement} */ (document.querySelector("main"));
 const bar = /** @type {HTMLElement} */ (document.querySelector("nav"));
 const note = /** @type {HTMLElement} */ (document.querySelector(".note"));
 
-/** @param {string} label @param {() => void} act */
-function button(label, act) {
-	const b = document.createElement("button");
-	b.type = "button";
-	b.textContent = label;
-	b.addEventListener("click", act);
-	bar.append(b);
-	return b;
-}
-
 // ---- Slider ----
 
 let at = 50;
@@ -46,6 +36,10 @@ stage.addEventListener("keydown", (e) => {
 
 const videos = [...document.querySelectorAll("video")];
 let toggle = () => {};
+/** The moment both videos show, for a note. */
+let when = (/** @type {HTMLElement | undefined} */ _marked) => "";
+/** @type {() => () => void} */
+let hold = () => () => {};
 if (videos.length === 2) {
 	const [a, b] = videos;
 	/** The longer one leads. */
@@ -54,7 +48,7 @@ if (videos.length === 2) {
 	const tell = (/** @type {string} */ state) => parent.postMessage({ omp: "media", state, t: lead.currentTime }, "*");
 	const clock = (/** @type {number} */ s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 
-	const play = button("Play", () => toggle());
+	const play = addButton(bar, "Play", "Play or pause (Space)", () => toggle());
 	const seek = document.createElement("input");
 	seek.type = "range";
 	seek.min = "0";
@@ -64,7 +58,7 @@ if (videos.length === 2) {
 	const time = document.createElement("output");
 	bar.append(seek, time);
 	b.muted = true;
-	const sound = button("Sound: left", () => {
+	const sound = addButton(bar, "Sound: left", "Hear the other video", () => {
 		a.muted = !a.muted;
 		b.muted = !a.muted;
 		sound.textContent = `Sound: ${a.muted ? "right" : "left"}`;
@@ -131,7 +125,20 @@ if (videos.length === 2) {
 		note.hidden = false;
 	}, 400);
 	const info = fetch("info").then((r) => r.json()).catch(() => ({}));
+	/** @type {(number | null)[]} */
+	let rates = [];
+	const shownTime = new Map(videos.map((v) => [v, frameTime(v)]));
+	when = (/** @type {HTMLElement | undefined} */ marked) => {
+		const v = videos.find((x) => x === marked) ?? a;
+		return ` ${moment(/** @type {() => number} */ (shownTime.get(v))(), rates[videos.indexOf(v)])}`;
+	};
+	hold = () => {
+		const played = !lead.paused;
+		lead.pause();
+		return () => void (played && start());
+	};
 	void info.then((i) => {
+		rates = i.fps ?? [];
 		clearTimeout(waiting);
 		note.textContent = i.note ?? "";
 		note.hidden = !i.note;
@@ -145,13 +152,26 @@ if (videos.length === 2) {
 		);
 }
 
-const view = button("Side by side", () => {
+const view = addButton(bar, "Side by side", "Side by side or under a slider", () => {
 	stage.classList.toggle("slider");
 	view.textContent = sliding() ? "Side by side" : "Slider";
 });
 view.className = "end";
 
-window.addEventListener("focus", () => stage.focus());
+const sides = /** @type {(HTMLImageElement | HTMLVideoElement)[]} */ ([...document.querySelectorAll("figure > img, figure > video")]);
+takeNotes({
+	bar,
+	where: (marked) => `${marked ? quoted(names[sides.indexOf(marked)]) : names.map(quoted).join(" and ")}${when(marked)}`,
+	at: (x) => {
+		const box = stage.getBoundingClientRect();
+		return sides[x - box.left < (box.width * (sliding() ? at : 50)) / 100 ? 0 : 1];
+	},
+	hold: () => hold(),
+});
+
+window.addEventListener("focus", () => {
+	if (document.activeElement === document.body) stage.focus();
+});
 window.addEventListener("keydown", (e) => {
 	if (e.key === " " && e.target === stage) {
 		e.preventDefault();

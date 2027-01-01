@@ -9,7 +9,8 @@ import { fileURLToPath } from "node:url";
 
 // Local files that a reply embeds with `<iframe>` in a Tern session. Tern gives them to the page as `file:`
 // addresses, which a webview cannot load, so this serves them on the loopback interface: a player for video
-// and audio, a slider for `a.png?vs=b.png`, and HTML files as they are.
+// and audio, pictures one at a time (`a.png`, `looks/*.webp`, `a.png?set=b.png|c.png`), a slider for
+// `a.png?vs=b.png`, and HTML files as they are.
 //
 // Every embed gets an address with a random id of its own. It reaches only the files that embed names and,
 // for an HTML file, the folder it may load its scripts, styles and pictures from.
@@ -65,7 +66,7 @@ const CODE: Readonly<Record<string, string>> = {
 const TEXT = new Set(["txt", "md", "json", "jsonl", "csv", "tsv", "log", "xml", "yml", "yaml", "toml", "srt", "vtt"]);
 
 /** The files in media/embed. */
-const PARTS = new Set(["embed.css", "frame.js", "player.js", "compare.js"]);
+const PARTS = new Set(["embed.css", "frame.js", "notes.js", "player.js", "compare.js", "set.js"]);
 
 const extension = (file: string) => path.extname(file).slice(1).toLowerCase();
 type MediaKind = "video" | "audio" | "image";
@@ -80,20 +81,30 @@ function typeOf(file: string): string {
 	return TEXT.has(ext) ? "text/plain; charset=utf-8" : "application/octet-stream";
 }
 
-/** The file a `file:` address names, and the second one of a comparison (`?vs=`), as written. */
-export function parseEmbedUrl(url: string): { file: string; versus?: string } {
+/** What an embed's address names, as written: a file, and the second one of a comparison or the others of a set. */
+interface Named {
+	file: string;
+	versus?: string;
+	set?: string[];
+}
+
+/** The files a `file:` address names, with `?vs=` or `?set=`. */
+export function parseEmbedUrl(url: string): Named {
 	const parsed = new URL(url);
 	// Another machine's share: opening it would send the user's Windows login there.
 	if (parsed.protocol !== "file:" || parsed.host) throw new Error("not a file on this computer");
-	const versus = /^\?vs=(.+)$/s.exec(parsed.search)?.[1];
-	if (versus === undefined) return { file: fileURLToPath(parsed) };
-	let name = versus;
+	const file = fileURLToPath(parsed);
+	const [, how, others] = /^\?(vs|set)=(.+)$/s.exec(parsed.search) ?? [];
+	if (others === undefined) return { file };
+	let names = others;
 	try {
-		name = decodeURIComponent(versus);
+		names = decodeURIComponent(others);
 	} catch {
 		// Not encoded: a name with a percent sign.
 	}
-	return { file: fileURLToPath(parsed), versus: /^file:/i.test(name) ? fileURLToPath(name) : name };
+	const plain = (name: string) => (/^file:/i.test(name) ? fileURLToPath(name) : name);
+	if (how === "vs") return { file, versus: plain(names) };
+	return { file, set: names.split("|").map((name) => name.trim()).filter(Boolean).map(plain) };
 }
 
 /** `file`, or the file its `%20` and such stand for: agents write a path as an address too, and omp encodes it again. */
@@ -106,6 +117,38 @@ function existing(file: string): string | undefined {
 		return undefined;
 	}
 }
+
+/** Whether a name stands for all pictures like it, such as `looks/*`. */
+const isPattern = (file: string) => path.basename(file).includes("*");
+
+/** The pictures shown in one set at most. */
+const MAX_SET = 200;
+
+/** `file`, or the pictures it stands for when its last part has a `*`, by name with numbers in order. */
+function matching(file: string): string[] {
+	const pattern = path.basename(file);
+	if (!isPattern(file)) return [file];
+	const like = new RegExp(`^${pattern.split("*").map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`, "i");
+	const dir = path.dirname(file);
+	let names: string[];
+	try {
+		names = fs.readdirSync(dir);
+	} catch {
+		return [];
+	}
+	return names.filter((name) => like.test(name) && mediaKind(name) === "image").sort((a, b) => a.localeCompare(b, "en", { numeric: true })).map((name) => path.join(dir, name));
+}
+
+/** `name` of an embed's second or later file: from the session's folder, else beside the first file. */
+function besides(name: string, cwd: string, first: string): string {
+	const fromCwd = path.resolve(cwd, name);
+	const besideIt = path.resolve(path.dirname(first), name);
+	if (isPattern(name)) return matching(fromCwd).length ? fromCwd : besideIt;
+	return existing(fromCwd) ?? existing(besideIt) ?? fromCwd;
+}
+
+/** All pictures of a set. */
+const setFiles = (first: string, others: string[], cwd: string) => [...new Set([first, ...others.map((name) => besides(name, cwd, first))].flatMap(matching))].slice(0, MAX_SET);
 
 /** The bytes a `Range` header asks for of a file of `size` bytes; null when none of them exist. */
 function parseRange(header: string | undefined, size: number): { start: number; end: number } | undefined | null {
@@ -125,6 +168,8 @@ export interface Probe {
 	audio?: string;
 	/** The picture as it shows: turned, and with square pixels. */
 	size?: Size;
+	/** Frames per second, when they all last equally long. */
+	fps?: number;
 }
 
 export interface Size {
@@ -170,14 +215,25 @@ interface Stream {
 	height?: number;
 	sample_aspect_ratio?: string;
 	side_data_list?: { rotation?: number }[];
+	r_frame_rate?: string;
+	avg_frame_rate?: string;
 }
 
 async function probeFile(file: string, timeout = 30_000): Promise<Probe> {
-	const entries = "format=format_name:stream=codec_type,codec_name,width,height,sample_aspect_ratio:stream_side_data=rotation";
+	const entries = "format=format_name:stream=codec_type,codec_name,width,height,sample_aspect_ratio,r_frame_rate,avg_frame_rate:stream_side_data=rotation";
 	const out = JSON.parse(await run("ffprobe", ["-v", "error", "-protocol_whitelist", "file", "-show_entries", entries, "-of", "json", file], timeout));
 	const stream = (type: string) => (out.streams as Stream[] | undefined)?.find((s) => s.codec_type === type);
 	const video = stream("video");
-	return { format: out.format?.format_name ?? "", video: video?.codec_name, audio: stream("audio")?.codec_name, size: video && shownSize(video) };
+	return { format: out.format?.format_name ?? "", video: video?.codec_name, audio: stream("audio")?.codec_name, size: video && shownSize(video), fps: video && evenRate(video) };
+}
+
+function evenRate({ r_frame_rate, avg_frame_rate }: Stream): number | undefined {
+	const [rate, average] = [r_frame_rate, avg_frame_rate].map((text) => {
+		const [n, d] = (text ?? "").split("/").map(Number);
+		return n / d;
+	});
+	// The average of a short clip is off by a part of a frame.
+	return rate > 0 && Number.isFinite(rate) && Math.abs(rate - average) < rate * 0.01 ? rate : undefined;
 }
 
 function shownSize({ width, height, sample_aspect_ratio, side_data_list }: Stream): Size | undefined {
@@ -195,22 +251,28 @@ const USUAL: Size = { width: 1920, height: 1080 };
 /** The largest box, and the narrowest one the player's buttons fit in. */
 const BOX: Size = { width: 720, height: 540 };
 const MIN_WIDTH = 320;
-/** The bar with buttons under a comparison. */
-const COMPARE_BAR = 39;
-const COMPARE_MIN_WIDTH = 400;
+/** The bar with buttons under a comparison or a picture, and the width it needs. */
+const BAR = 39;
+const PICTURE_MIN_WIDTH = 400;
+const COMPARE_MIN_WIDTH = 540;
+/** The row of small pictures of a set. */
+const STRIP = 64;
 /** Output waits for this, so it is short. */
 const MEASURE_MS = 1500;
 
-/** The box for a picture of `size`: its shape, at most `BOX`, and not larger than the picture itself unless the buttons need it. */
-export function boxOf(size: Size, compare = false): Size {
+/** The box for a picture of `size`: its shape, at most `BOX`, and not larger than the picture itself unless the buttons need it. `below`: the height of what stands under the picture, which needs `least` width. */
+export function boxOf(size: Size, below = 0, least = MIN_WIDTH): Size {
 	const scale = Math.min(BOX.width / size.width, BOX.height / size.height, Math.max(1, MIN_WIDTH / size.width));
 	const width = Math.round(size.width * scale);
 	const height = Math.round(size.height * scale);
-	return compare ? { width: Math.max(width, COMPARE_MIN_WIDTH), height: height + COMPARE_BAR } : { width, height };
+	return below ? { width: Math.max(width, least), height: height + below } : { width, height };
 }
 
-/** Whether the `file:` address of an embed shows a video, or two files compared. */
-const hasShape = (url: string) => /^file:/i.test(url) && (mediaKind(url.split(/[?#]/)[0]) === "video" || /^[^#]*\?vs=/.test(url));
+/** Whether the `file:` address of an embed shows something with a shape of its own. */
+const hasShape = (url: string) => {
+	const file = url.split(/[?#]/)[0];
+	return /^file:/i.test(file) && (isPattern(file) || ["video", "image"].includes(mediaKind(file) ?? ""));
+};
 
 /** A media file as VS Code can play it. */
 interface Playable {
@@ -219,6 +281,7 @@ interface Playable {
 	note?: string;
 	/** For the message when it does not play after all. */
 	codecs?: string;
+	fps?: number;
 }
 
 const CACHE_AGE_MS = 24 * 60 * 60 * 1000;
@@ -269,6 +332,8 @@ export interface Embed {
 	media: boolean;
 	/** Only sound, so a small frame is enough. */
 	sound: boolean;
+	/** A page of ours, which may add notes to the user's message. */
+	own: boolean;
 }
 
 const MAX_GRANTS = 500;
@@ -311,7 +376,7 @@ export class EmbedServer {
 	/** An address for the `file:` address of an embed, with relative names in it resolved in `cwd`. */
 	async open(url: string, cwd: string, theme: EmbedTheme = {}): Promise<Embed> {
 		const { grant, at, media, sound } = this.grant(url, cwd, theme);
-		return { src: `${await this.add(grant)}/${at}`, media, sound };
+		return { src: `${await this.add(grant)}/${at}`, media, sound, own: grant.html !== undefined };
 	}
 
 	/** An address the Tern page can fetch `file` from. */
@@ -353,19 +418,24 @@ export class EmbedServer {
 
 	/** The box an embed should get, or undefined to leave it to Tern. */
 	async box(url: string, cwd: string): Promise<Size | undefined> {
-		let named: { file: string; versus?: string };
+		let named: Named;
 		try {
 			named = parseEmbedUrl(url);
 		} catch {
 			return undefined;
 		}
-		const file = existing(path.resolve(cwd, named.file));
-		if (file === undefined) return undefined;
+		const first = existing(named.file) ?? named.file;
+		const isPicture = (isPattern(first) || mediaKind(first) === "image") && named.versus === undefined;
+		const files = isPicture ? setFiles(first, named.set ?? [], cwd) : [first];
+		const file = files[0];
+		if (file === undefined || !fs.existsSync(file)) return undefined;
 		const probe = await probeFile(file, MEASURE_MS).catch((err) => {
 			this.log(`cannot measure ${file}: ${err}`);
 			return undefined;
 		});
-		return boxOf(probe?.size ?? USUAL, named.versus !== undefined);
+		const size = probe?.size ?? USUAL;
+		if (isPicture) return boxOf(size, BAR + (files.length > 1 ? STRIP : 0), PICTURE_MIN_WIDTH);
+		return named.versus !== undefined ? boxOf(size, BAR, COMPARE_MIN_WIDTH) : boxOf(size);
 	}
 
 	private async add(grant: Grant): Promise<string> {
@@ -396,36 +466,41 @@ export class EmbedServer {
 		});
 		const say = (text: string) => page("omp", `<body class="message"><p>${escapeHtml(text)}</p>`);
 
-		let named: { file: string; versus?: string };
+		let named: Named;
 		try {
 			named = parseEmbedUrl(url);
 		} catch (err) {
 			return say(`Cannot show ${url}: ${err instanceof Error ? err.message : err}.`);
 		}
 		const file = existing(named.file) ?? named.file;
-		const files = [file];
-		if (named.versus !== undefined) {
-			const fromCwd = path.resolve(cwd, named.versus);
-			const besideIt = path.resolve(path.dirname(file), named.versus);
-			files.push(existing(fromCwd) ?? existing(besideIt) ?? fromCwd);
-		}
+		const files = named.versus !== undefined ? [file, besides(named.versus, cwd, file)] : setFiles(file, named.set ?? [], cwd);
+		if (!files.length) return say(`No picture matches ${file}`);
 		const missing = files.find((f) => !fs.statSync(f, { throwIfNoEntry: false })?.isFile());
 		if (missing) return say(`File not found: ${missing}`);
 		const names = files.map((f) => path.basename(f));
 		const kinds = files.map(mediaKind);
+		// How a note names them: as a reply would.
+		const paths = ` data-names="${escapeHtml(JSON.stringify(files.map((f) => (inside(cwd, f) ? path.relative(cwd, f) : f).replaceAll("\\", "/"))))}"`;
+		const status = '<p class="note" role="status" hidden></p>';
 
-		if (files.length === 2) {
+		if (named.versus !== undefined) {
 			const [a, b] = kinds;
 			if (!a || a !== b || a === "audio") return say(`Can only compare two pictures or two videos, not ${names.join(" and ")}.`);
 			const figures = names.map((name, n) => `<figure><${a === "image" ? `img src="m/${n}" alt=""` : `video src="m/${n}" preload="auto" playsinline`}>${a === "image" ? "" : "</video>"}<figcaption>${escapeHtml(name)}</figcaption></figure>`).join("");
-			return page(names.join(" and "), `<body class="compare ${a}"><main class="slider" tabindex="0">${figures}<div class="handle"></div></main><p class="note" role="status" hidden></p><nav></nav><script src="compare.js"></script>`, files, [a, a]);
+			return page(names.join(" and "), `<body class="compare ${a}"${paths}><main class="slider" tabindex="0">${figures}<div class="handle"></div></main>${status}<nav></nav><script src="notes.js"></script><script src="compare.js"></script>`, files, [a, a]);
 		}
 		const [kind] = kinds;
+		if (kind === "image" || files.length > 1) {
+			const other = names[kinds.findIndex((k) => k !== "image")];
+			if (other) return say(`A set shows only pictures, not ${other}.`);
+			const strip = files.length > 1 ? `<div class="strip">${names.map((name, n) => `<button type="button" title="${escapeHtml(name)}"><img src="m/${n}" alt="${escapeHtml(name)}" loading="lazy"></button>`).join("")}</div>` : "";
+			return page(names.length > 1 ? `${names.length} pictures` : names[0], `<body class="set"${paths}><main tabindex="0"><img alt=""></main>${strip}<nav></nav><script src="notes.js"></script><script src="set.js"></script>`, files, kinds as MediaKind[]);
+		}
 		if (kind === "video" || kind === "audio") {
-			return page(names[0], `<body class="${kind}"><${kind} controls playsinline preload="metadata" src="m/0" aria-label="${escapeHtml(names[0])}"></${kind}><p class="note" role="status" hidden></p><script src="player.js"></script>`, files, [kind]);
+			return page(names[0], `<body class="${kind}"${paths}><${kind} controls playsinline preload="metadata" src="m/0" aria-label="${escapeHtml(names[0])}"></${kind}><div class="tools"></div>${status}<script src="notes.js"></script><script src="player.js"></script>`, files, [kind]);
 		}
 		const ext = extension(file);
-		if (!kind && !Object.hasOwn(PAGE, ext) && !TEXT.has(ext)) return say(`VS Code cannot show ${names[0]} here.`);
+		if (!Object.hasOwn(PAGE, ext) && !TEXT.has(ext)) return say(`VS Code cannot show ${names[0]} here.`);
 		// A page may use files beside and above it (`../style.css`), as far as the session's own folder goes.
 		const root = Object.hasOwn(PAGE, ext) && inside(cwd, file) ? path.resolve(cwd) : path.dirname(file);
 		const at = path.relative(root, file).split(path.sep).map(encodeURIComponent).join("/");
@@ -453,13 +528,15 @@ export class EmbedServer {
 
 	private async convert(file: string, key: string): Promise<Playable> {
 		let codecs = "";
+		let fps: number | undefined;
 		try {
 			const probe = await probeFile(file);
+			fps = probe.fps;
 			codecs = [probe.video, probe.audio].filter(Boolean).join(", ");
 			const how = conversion(file, probe);
-			if (!how) return { file, codecs };
+			if (!how) return { file, codecs, fps };
 			const out = path.join(this.cache, `${key}.${how.ext}`);
-			if (fs.existsSync(out)) return { file: out, codecs };
+			if (fs.existsSync(out)) return { file: out, codecs, fps };
 			const job = this.queue.then(async () => {
 				const started = Date.now();
 				fs.mkdirSync(this.cache, { recursive: true });
@@ -476,12 +553,12 @@ export class EmbedServer {
 			});
 			this.queue = job.catch(() => {});
 			await job;
-			return { file: out, codecs };
+			return { file: out, codecs, fps };
 		} catch (err) {
 			const missing = (err as NodeJS.ErrnoException).code === "ENOENT";
 			this.log(`cannot check or convert ${file}: ${missing ? "ffmpeg is not on the PATH" : err}`);
-			if (["mp3", "wav", "flac", "webm"].includes(extension(file))) return { file, codecs };
-			return { file, codecs, note: missing ? "VS Code plays no AAC sound. With ffmpeg on the PATH, omp-manager converts it." : "The sound could not be converted, so this may play silent." };
+			if (["mp3", "wav", "flac", "webm"].includes(extension(file))) return { file, codecs, fps };
+			return { file, codecs, fps, note: missing ? "VS Code plays no AAC sound. With ffmpeg on the PATH, omp-manager converts it." : "The sound could not be converted, so this may play silent." };
 		}
 	}
 
@@ -550,7 +627,7 @@ export class EmbedServer {
 		if (what === "info") {
 			res.setHeader("Access-Control-Allow-Origin", "*");
 			const all = await Promise.all(grant.media.map((m) => m.playable()));
-			return text("application/json", JSON.stringify({ note: all.find((p) => p.note)?.note, codecs: all.map((p) => p.codecs).filter(Boolean).join("; ") }));
+			return text("application/json", JSON.stringify({ note: all.find((p) => p.note)?.note, codecs: all.map((p) => p.codecs).filter(Boolean).join("; "), fps: all.map((p) => p.fps ?? null) }));
 		}
 		if (what === "m" && grant.media[Number(below[0])]) return this.send(req, res, (await grant.media[Number(below[0])].playable()).file);
 		refuse(404);
@@ -592,14 +669,67 @@ export class EmbedServer {
 
 // ---- omp's output ----
 
-const TEXT_VALUE = '"(?:[^"\\\\]|\\\\.)*"';
+const TEXT_VALUE = '"(?:[^"\\\\\\x1b]|\\\\.)*"';
 const EMBED_ROLE = '"role":"omp.embed"';
 const EMBED = new RegExp(`("k":"web","p":\\{"role":"omp\\.embed","url":(${TEXT_VALUE}))(?:,"title":(${TEXT_VALUE}))?`, "g");
 const TSP_START = "\x1b_tsp;";
 /** Height of the box of an embed with only sound: the player's bar. */
 const SOUND_HEIGHT = "72px";
-/** omp cuts its messages below 64 KiB, so an open one longer than this will not end. */
+/** omp sends its messages in pieces below 64 KiB, so an open one longer than this will not end. */
 const MAX_OPEN = 128 * 1024;
+/** Characters in a piece: below Tern's limit of 65 536 bytes, whatever they take. */
+const PIECE = 16_000;
+
+/**
+ * omp's output with every message whole. omp sends a large one, such as the chat of a restored session, in pieces
+ * (`c=<number>;`, and `m=1;` on all but the last), and a text can run across them.
+ */
+export class WholeMessages {
+	/** A message whose end has not come yet. */
+	private rest = "";
+	/** The pieces so far of the message that comes in several, and its number. */
+	private pieces: string[] = [];
+	private number: string | undefined;
+
+	/** `data` up to the last whole message. With `last` nothing more comes. */
+	read(data: string, last = false): string {
+		data = this.rest + data;
+		const open = data.lastIndexOf(TSP_START);
+		const whole = last || open < 0 || data.includes("\x1b\\", open) || data.length - open > MAX_OPEN ? data.length : open;
+		this.rest = data.slice(whole);
+		data = data.slice(0, whole);
+		if (this.number === undefined && !data.includes(";m=1;")) return data;
+		return data.replace(/\x1b_tsp;f;c=([^;\x1b]*);(m=1;)?([^\x1b]*)\x1b\\/g, (_all, number: string, more: string | undefined, piece: string) => {
+			// Tern drops a message that another one interrupts.
+			if (number !== this.number) this.pieces = [];
+			this.number = number;
+			this.pieces.push(piece);
+			if (more) return "";
+			const body = this.pieces.join("");
+			this.pieces = [];
+			this.number = undefined;
+			return `${TSP_START}f;${body}\x1b\\`;
+		});
+	}
+}
+
+/** `data`, whole messages, with the large ones in pieces again, as Tern takes them. */
+export function inPieces(data: string): string {
+	if (data.length <= PIECE) return data;
+	return data.replace(/\x1b_tsp;f;([^\x1b]*)\x1b\\/g, (all: string, body: string) => {
+		if (body.length <= PIECE) return all;
+		const pieces: string[] = [];
+		for (let at = 0; at < body.length; ) {
+			let end = Math.min(at + PIECE, body.length);
+			// Not where the next piece would read as a parameter (`x=1;`), nor inside a character of two units.
+			while (end < body.length && end > at + 1 && /[\w\-\udc00-\udfff]/.test(body[end])) end--;
+			if (end === at + 1) end = Math.min(at + PIECE, body.length);
+			pieces.push(body.slice(at, end));
+			at = end;
+		}
+		return pieces.map((piece, n) => `${TSP_START}f;c=e;${n < pieces.length - 1 ? "m=1;" : ""}${piece}\x1b\\`).join("");
+	});
+}
 
 /**
  * The embeds in omp's output. The page finds an embed's box by its caption, so each address gets a caption of its
@@ -627,15 +757,10 @@ export class EmbedNames {
 		this.boxes.set(url, box);
 	}
 
-	/**
-	 * `data` with those captions and boxes, and the embeds new in it. `rest` is a message whose end has not come yet, to
-	 * prepend to the next output; with `last` there is none. An embed that omp cuts in two messages is not found.
-	 */
-	read(data: string, last = false): { text: string; rest: string; added: [string, string][] } {
-		const open = data.lastIndexOf(TSP_START);
-		const whole = last || open < 0 || data.includes("\x1b\\", open) || data.length - open > MAX_OPEN ? data.length : open;
+	/** `data`, whole messages, with those captions and boxes, and the embeds new in it. */
+	read(data: string): { text: string; added: [string, string][] } {
 		const added: [string, string][] = [];
-		const text = data.slice(0, whole).replace(EMBED, (_all, start: string, address: string, title = '""') => {
+		const text = data.replace(EMBED, (_all, start: string, address: string, title = '""') => {
 			const url: string = JSON.parse(address);
 			let name = this.byUrl.get(url);
 			if (name === undefined) {
@@ -652,7 +777,7 @@ export class EmbedNames {
 			const size = sound ? `,"w":"100%","h":"${SOUND_HEIGHT}"` : box ? `,"w":"${box.width}px","h":"${box.height}px"` : "";
 			return `${start},"title":${JSON.stringify(name)}${size}`;
 		});
-		return { text, rest: data.slice(whole), added };
+		return { text, added };
 	}
 }
 
@@ -725,6 +850,78 @@ export class MarkdownPictures {
 		return out.join("\n");
 	}
 }
+
+/** The text in omp's input box and where its cursor is, from what omp tells Tern. Undefined while it shows none. */
+export class Draft {
+	private id: string | undefined;
+	/** Another field has the keyboard, such as the search in omp's settings. */
+	private busy = false;
+	private text = "";
+	private cursor = 0;
+
+	/** @param data whole messages of omp's output */
+	read(data: string): void {
+		if (!Draft.TELLS.test(data)) return;
+		for (const [, json] of data.matchAll(/\x1b_tsp;[a-z]+;([^\x1b]*)\x1b\\/g)) {
+			if (!Draft.TELLS.test(json)) continue;
+			let message: { ops?: unknown[][] };
+			try {
+				message = JSON.parse(json);
+			} catch {
+				continue;
+			}
+			if (!Array.isArray(message.ops)) this.find(message);
+			else for (const op of message.ops) this.apply(op);
+		}
+	}
+
+	private static readonly INPUT = "composer/line/input";
+	/** In messages that can matter; most of omp's output is none. */
+	private static readonly TELLS = /composer\/line\/input"|\["(?:del|focus)",/;
+
+	private find(node: unknown): void {
+		if (Array.isArray(node)) for (const child of node) this.find(child);
+		else if (node && typeof node === "object") {
+			const { id, k, p } = node as { id?: unknown; k?: unknown; p?: { text?: unknown; cursor?: unknown } };
+			if (k === "editor" && typeof id === "string" && id.endsWith(Draft.INPUT)) {
+				this.id = id;
+				this.text = typeof p?.text === "string" ? p.text : "";
+				this.cursor = typeof p?.cursor === "number" ? p.cursor : this.text.length;
+			} else for (const child of Object.values(node)) if (child && typeof child === "object") this.find(child);
+		}
+	}
+
+	private apply([op, id, ...rest]: unknown[]): void {
+		if (op === "add") return this.find(rest);
+		// None when omp only looks for keys; whether it takes the text then shows after.
+		if (op === "focus") this.busy = typeof id === "string" && !id.endsWith(Draft.INPUT);
+		if (this.id === undefined || typeof id !== "string") return;
+		if (op === "del" && (id === this.id || this.id.startsWith(`${id}/`))) this.id = undefined;
+		if (id !== this.id) return;
+		if (op === "text") this.text = (rest[0] === "append" ? this.text : "") + String(rest[1]);
+		else if (op === "splice") this.text = this.text.slice(0, Number(rest[0])) + String(rest[2]) + this.text.slice(Number(rest[0]) + Number(rest[1]));
+		else if (op === "set") {
+			const { text, cursor } = rest[0] as { text?: unknown; cursor?: unknown };
+			if (typeof text === "string") this.text = text;
+			if (typeof cursor === "number") this.cursor = cursor;
+		}
+	}
+
+	/** `line` with the breaks that keep it a line of its own at the cursor; undefined when omp's input box is away or another field has the keyboard. `open`: the user goes on writing on it. */
+	placed(line: string, open = false): string | undefined {
+		if (this.id === undefined || this.busy) return undefined;
+		const before = this.text.slice(0, this.cursor);
+		const after = this.text.slice(this.cursor);
+		return `${before && !before.endsWith("\n") ? "\n" : ""}${line}${open || after.startsWith("\n") ? "" : "\n"}`;
+	}
+
+	has(line: string): boolean {
+		return this.id !== undefined && this.text.includes(line);
+	}
+}
+
+/** What a page of ours noted, as one line without anything a terminal would obey. */
+export const noteLine = (text: string) => text.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]+/g, " ").slice(0, 2000);
 
 /** The last part of an address, for a caption. */
 function fileName(url: string): string {
