@@ -46,8 +46,8 @@ export function publishedEarlier(state: Omit<SessionStateV1, "v" | "at">): void 
 }
 
 /** Runs omp's handlers for `event` and returns what they answer. */
-export function emit(event: string, payload: unknown = {}): unknown[] {
-	return (handlers.get(event) ?? []).map((handler) => handler(payload, {}));
+export function emit(event: string, payload: unknown = {}, ctx: unknown = {}): unknown[] {
+	return (handlers.get(event) ?? []).map((handler) => handler(payload, ctx));
 }
 
 const loader = Module as unknown as { _load(request: string, ...rest: unknown[]): unknown };

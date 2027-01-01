@@ -136,6 +136,52 @@ test("the agent learns about embeds once, and only in a Tern tab's own session",
 	assert.equal(start(["base"]), undefined, "a subagent");
 });
 
+test("the notes of embeds go with the user's next message, once, and never into a command", (t) => {
+	const file = path.join(agentDir, "notes.json");
+	t.after(() => delete process.env.OMP_MANAGER_NOTES);
+	const send = (text: string, source = "interactive") => emit("input", { type: "input", text, source })[0];
+	const wait = (content: object) => fs.writeFileSync(file, JSON.stringify(content));
+	publish(session());
+	wait({ text: "a: 1" });
+	assert.equal(send("hi"), undefined, "a VS Code terminal has no notes");
+	process.env.OMP_MANAGER_NOTES = file;
+	for (const command of ["/new", "!ls", "!!ls", "$ print(1)", "$$ x = 1"]) assert.equal(send(command), undefined, command);
+	assert.equal(send("hi", "rpc"), undefined);
+	publish(session({ subagent: true, terminal: undefined }));
+	assert.equal(send("hi"), undefined, "a subagent");
+	publish(session());
+	assert.deepEqual(send("$50 is fine"), { text: "$50 is fine\n\na: 1" });
+	assert.equal(fs.existsSync(file), false);
+	assert.equal(send("again"), undefined);
+	wait({ text: "a: 2" });
+	assert.deepEqual(send(""), { text: "a: 2" }, "only a picture");
+});
+
+test("notes are sent without a message when the user asks for it, and land in the input box when omp refuses", async (t) => {
+	const file = path.join(agentDir, "notes.json");
+	process.env.OMP_MANAGER_NOTES = file;
+	t.after(() => delete process.env.OMP_MANAGER_NOTES);
+	t.mock.timers.enable({ apis: ["setInterval"] });
+	const sent: string[] = [];
+	const kept: string[] = [];
+	let fails = false;
+	Object.assign(pi, { sendUserMessage: async (text: string) => void (fails ? assert.fail() : sent.push(text)) });
+	publish(session());
+	emit("session_start", {}, { ui: { pasteToEditor: (text: string) => kept.push(text) } });
+	fs.writeFileSync(file, JSON.stringify({ text: "a: 1" }));
+	t.mock.timers.tick(700);
+	assert.deepEqual(sent, [], "they wait for a message");
+	fs.writeFileSync(file, JSON.stringify({ text: "a: 1", send: true }));
+	t.mock.timers.tick(700);
+	assert.deepEqual(sent, ["a: 1"]);
+	fails = true;
+	fs.writeFileSync(file, JSON.stringify({ text: "a: 2", send: true }));
+	t.mock.timers.tick(700);
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.deepEqual(kept, ["a: 2"]);
+	emit("session_shutdown");
+});
+
 test("never throws into omp, even when the record cannot be written", () => {
 	// A directory where the map file should go makes the rename fail.
 	fs.mkdirSync(mapFile, { recursive: true });

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.20.0
+
+- **Notes and picks no longer go into omp's input box.** They wait in a bar under the chat and go along with your next message, also while omp works. Click the bar to read, change or delete them. **Send now** sends them without a message of yours and leaves your draft alone. A command such as `/new` leaves them waiting, and they survive a reload of the window.
+- **Take a pick back.** **Pick** becomes **Unpick** on a picture you picked (`P` does both). You can pick several pictures of a set.
+
 ## 0.19.0
 
 - **A long chat showed nothing in a Tern tab** after it was restored or resumed. 0.18.3 brought this fault; it is fixed.

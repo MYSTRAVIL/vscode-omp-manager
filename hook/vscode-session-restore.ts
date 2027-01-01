@@ -154,7 +154,7 @@ const EMBEDS = `# Embeds in this chat
 An \`<iframe src="…" title="…"></iframe>\` alone on its line also shows local files. The path is relative to the working directory, with spaces as they are. All of these need \`<iframe>\`; \`<img>\` shows only a plain picture:
 - Video and audio play: \`<iframe src="out/my clip.mp4" title="…"></iframe>\`, or \`voice.mp3\`. \`#t=83\` or \`#t=1:23\` after the name opens at that moment, \`#t=83,95\` plays only that part. Pointing out moments in a video? One embed per moment.
 - Two pictures or two videos under a slider: \`<iframe src="before.png?vs=after.png" title="…"></iframe>\`.
-- Pictures to choose from or to go through: \`<iframe src="looks/*.webp" title="…"></iframe>\`, or \`src="a.png?set=b.png|c.png"\`. They show one at a time with a row of small ones; the user's choice arrives in his message as \`Pick: looks/b.webp\`. One picture works too, and \`<img>\` is enough when there is nothing to choose or comment.
+- Pictures to choose from or to go through: \`<iframe src="looks/*.webp" title="…"></iframe>\`, or \`src="a.png?set=b.png|c.png"\`. They show one at a time with a row of small ones; each picture the user picked arrives in his message as a line \`Pick: looks/b.webp\`. One picture works too, and \`<img>\` is enough when there is nothing to choose or comment.
 - The user can write notes on all of these. They arrive in his message as \`out/clip.mp4 at 1:06.20 (frame 1986), spot 640,360 in 1280x720: text\`; spots and areas are pixels of that file.
 - An \`<iframe>\` works only at the top level of a reply: inside \`:::columns\` or another \`:::\` block it shows as text. Pictures (\`<img>\`) from this computer show there too, so use columns for pictures side by side.
 - HTML files run their scripts. They have no storage and cannot fetch other local files: put the data into the page.
@@ -162,6 +162,42 @@ Embed a file the user should see or hear now; otherwise name its path.`;
 
 interface AgentStart {
 	systemPrompt?: string[];
+}
+
+/** What the user is about to send. */
+interface Input {
+	text: string;
+	source?: string;
+}
+
+/** More of omp's extension API than omp-session-core describes. */
+interface Messenger {
+	sendUserMessage?(text: string): unknown;
+}
+interface UiContext {
+	ui?: { pasteToEditor?(text: string): void };
+}
+
+/** How often to look whether the user wants his notes sent without a message. */
+const NOTES_POLL_MS = 300;
+/** A command, or code omp runs itself: notes would become part of it. */
+const COMMAND = /^\s*(?:[/!]|\$\$?\s)/;
+
+/**
+ * The notes the user made on embeds (src/notes.ts). Deleting the file takes them, so that of two copies of this hook only
+ * one adds them. `asked`: only when he wants them sent now.
+ */
+function takeNotes(asked = false): string | undefined {
+	const file = process.env.OMP_MANAGER_NOTES;
+	if (!file) return undefined;
+	try {
+		const { text, send } = JSON.parse(fs.readFileSync(file, "utf8")) as { text: string; send?: boolean };
+		if (asked && !send) return undefined;
+		fs.rmSync(file);
+		return text;
+	} catch {
+		return undefined; // None wait.
+	}
 }
 
 export default function (pi: OmpExtensionApi): void {
@@ -179,4 +215,30 @@ export default function (pi: OmpExtensionApi): void {
 		if (process.env.OMP_MANAGER_EMBEDS !== "1" || !core.state()?.terminal || !prompt || prompt.includes(EMBEDS)) return undefined;
 		return { systemPrompt: [...prompt, EMBEDS] };
 	});
+
+	pi.on("input", (event) => {
+		const { text, source } = event as Input;
+		if (source !== "interactive" || !core.state()?.terminal || COMMAND.test(text)) return undefined;
+		const notes = takeNotes();
+		return notes ? { text: text.trim() ? `${text}\n\n${notes}` : notes } : undefined;
+	});
+	let timer: NodeJS.Timeout | undefined;
+	pi.on("session_start", (_event, ctx) => {
+		const { sendUserMessage } = pi as Messenger;
+		if (!process.env.OMP_MANAGER_NOTES || !sendUserMessage) return;
+		clearInterval(timer);
+		timer = setInterval(() => {
+			const notes = core.state()?.terminal && takeNotes(true);
+			if (!notes) return;
+			// Not sent after all: into the input box, so they are not lost.
+			const keep = () => (ctx as UiContext).ui?.pasteToEditor?.(notes);
+			try {
+				void Promise.resolve(sendUserMessage.call(pi, notes)).catch(keep);
+			} catch {
+				keep();
+			}
+		}, NOTES_POLL_MS);
+		timer.unref();
+	});
+	pi.on("session_shutdown", () => clearInterval(timer));
 }

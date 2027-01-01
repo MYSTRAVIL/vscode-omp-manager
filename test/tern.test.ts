@@ -148,7 +148,7 @@ function fakeTern(hello?: unknown, size?: unknown) {
 		},
 	};
 	const ctx = { extensionUri: uri("x"), globalStorageUri: uri("x"), globalState: { get: (k: string) => state.get(k), update: async (k: string, v: unknown) => void state.set(k, v) } };
-	const host = new TernHost(ctx as unknown as vscode.ExtensionContext, pty, { file: "omp", args: [], env: {}, label: "test" }, vscode.window.createOutputChannel("t", { log: true }));
+	const host = new TernHost(ctx as unknown as vscode.ExtensionContext, pty, { file: "omp", args: [], env: {}, label: "test", notesFile: path.join(os.tmpdir(), "omp-notes-none.json") }, vscode.window.createOutputChannel("t", { log: true }));
 	// The page's messages, without `ready`'s download of Tern.
 	const page = (m: { type: string; [key: string]: unknown }) => {
 		(host as unknown as { ready: boolean }).ready = true;

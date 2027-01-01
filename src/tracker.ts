@@ -1,5 +1,6 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import * as vscode from "vscode";
@@ -8,12 +9,15 @@ import { type Renderer, type SessionHost, TerminalHost, wantedRenderer } from ".
 import { type LeaseState, leaseState } from "./lease";
 import { log } from "./log";
 import { loadPty } from "./pty";
+import type { Note } from "./notes";
 import type { SessionIndex } from "./sessions";
 import { TERN_ENV, TernHost, ternOmpOverlay } from "./tern";
 import { DirWatcher } from "./watch";
 
 /** Env var the omp-side hook reads to tie a session to the terminal or Tern tab that runs it. */
 export const TERMINAL_ENV = "OMP_VSCODE_TERMINAL";
+/** Names the file with the notes that omp adds to the user's next message (src/notes.ts). */
+const NOTES_ENV = "OMP_MANAGER_NOTES";
 
 const STATE_KEY = "omp.openSessions";
 // Window close can surface as a non-shutdown exit before the extension host stops.
@@ -60,6 +64,8 @@ interface SavedSession {
 	/** The session's `OMP_VSCODE_TERMINAL` and omp process, for a terminal that outlives the extension host. */
 	key?: string;
 	pid?: number;
+	/** Notes on embeds that wait for the user's next message. */
+	notes?: readonly Note[];
 }
 
 interface Tracked {
@@ -137,6 +143,8 @@ export interface LaunchOptions {
 	env?: Readonly<Record<string, string>>;
 	/** Another tab opens over this one at once, so a Tern tab does not load Tern yet. */
 	covered?: boolean;
+	/** Notes on embeds that waited in the session when its window closed. */
+	notes?: readonly Note[];
 }
 
 function fileExists(file: string): boolean {
@@ -418,6 +426,7 @@ export class SessionTracker implements vscode.Disposable {
 		entry.opts = opts;
 		entry.launchedAt = launchedAt;
 		if (host instanceof TernHost) {
+			host.onDidChangeNotes(() => this.save());
 			const closing = host.onDidClose(() => this.scheduleUntrack(entry));
 			const reopening = host.onDidRequestTerminal(() => {
 				// The session moves to a terminal: its tab closing is no session ending.
@@ -478,7 +487,8 @@ export class SessionTracker implements vscode.Disposable {
 	/** omp on this extension's own pseudoterminal, drawn by Tern in an editor tab. */
 	private openTern(opts: LaunchOptions, key: string, args: string[], env: Record<string, string>): TernHost {
 		// The environment VS Code gives a terminal's process: the extension host's, cleaned of its own variables.
-		const full = mergeEnv(launcherEnv(process.env), TERN_ENV, env);
+		const notesFile = path.join(os.tmpdir(), "omp-manager-notes", `${key}.json`);
+		const full = mergeEnv(launcherEnv(process.env), TERN_ENV, env, { [NOTES_ENV]: notesFile });
 		const pty = loadPty().pty;
 		if (!pty) throw new Error("node-pty is not loaded");
 		const title = opts.sessionFile ? this.index.find(opts.sessionFile)?.title : undefined;
@@ -489,7 +499,7 @@ export class SessionTracker implements vscode.Disposable {
 		} catch (err) {
 			this.log.warn(`[${key.slice(0, 8)}] could not write the omp settings for Tern sessions, so the mouse wheel may not scroll: ${err}`);
 		}
-		return new TernHost(this.ctx, pty, { file: ompExecutable(), args: ternArgs, cwd: opts.cwd, env: full, preserveFocus: opts.preserveFocus, label: key.slice(0, 8), title, covered: opts.covered }, this.log);
+		return new TernHost(this.ctx, pty, { file: ompExecutable(), args: ternArgs, cwd: opts.cwd, env: full, preserveFocus: opts.preserveFocus, label: key.slice(0, 8), title, covered: opts.covered, notesFile, notes: opts.notes }, this.log);
 	}
 
 	/**
@@ -522,7 +532,7 @@ export class SessionTracker implements vscode.Disposable {
 			for (const [n, s] of sessions.entries()) {
 				// A session may have been opened by hand while the "ask" prompt waited.
 				if (this.openSessions().has(normPath(s.sessionFile))) continue;
-				const host = this.launch({ cwd: s.cwd, sessionFile: s.sessionFile, renderer: s.renderer ?? "terminal", covered: n < sessions.length - 1 }, continueTurns);
+				const host = this.launch({ cwd: s.cwd, sessionFile: s.sessionFile, renderer: s.renderer ?? "terminal", covered: n < sessions.length - 1, notes: s.notes }, continueTurns);
 				const settled = await Promise.race([host.processId.then(() => true), sleep(SPAWN_WAIT_MS).then(() => false)]);
 				if (!settled) this.log.warn(`No process ${SPAWN_WAIT_MS}ms after restoring ${s.sessionFile}; restoring the next session`);
 			}
@@ -810,7 +820,9 @@ export class SessionTracker implements vscode.Disposable {
 		if (this.restoring) return;
 		const list: SavedSession[] = [];
 		for (const t of this.tracked) {
-			if (t.sessionFile) list.push({ sessionFile: t.sessionFile, cwd: t.cwd, renderer: t.host.renderer, key: t.key, ...(t.pid === undefined ? {} : { pid: t.pid }) });
+			if (!t.sessionFile) continue;
+			const notes = t.host instanceof TernHost ? t.host.notes : [];
+			list.push({ sessionFile: t.sessionFile, cwd: t.cwd, renderer: t.host.renderer, key: t.key, ...(t.pid === undefined ? {} : { pid: t.pid }), ...(notes.length ? { notes } : {}) });
 		}
 		// Sessions still awaiting the restore prompt go after the open ones.
 		const saved = new Set(list.map((s) => normPath(s.sessionFile)));

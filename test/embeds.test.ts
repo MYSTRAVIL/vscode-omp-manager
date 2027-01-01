@@ -6,7 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
-import { boxOf, conversion, Draft, EmbedNames, EmbedServer, inPieces, MarkdownPictures, noteLine, parseEmbedUrl, trimCache, WholeMessages } from "../src/embeds";
+import { boxOf, conversion, EmbedNames, EmbedServer, inPieces, MarkdownPictures, parseEmbedUrl, trimCache, WholeMessages } from "../src/embeds";
 
 const PARTS = path.join(__dirname, "..", "..", "media", "embed");
 
@@ -142,35 +142,6 @@ test("only pages of ours may write notes", async (t) => {
 	const { server, url, cwd } = setup(t, { "work/a.png": "x", "work/page.html": "x" });
 	assert.equal((await server.open(url("work/a.png"), cwd)).own, true);
 	assert.equal((await server.open(url("work/page.html"), cwd)).own, false);
-});
-
-test("a note gets a line of its own at the cursor of the draft, whatever omp did to the draft before", () => {
-	const draft = new Draft();
-	const input = "dock/composer/composer/line/input";
-	const frame = (...ops: unknown[]) => `\x1b_tsp;f;${JSON.stringify({ sf: "s:1", s: 1, ops })}\x1b\\`;
-	assert.equal(draft.placed("N"), undefined, "no input box yet");
-	draft.read(`\x1b[?25l\x1b_tsp;o;${JSON.stringify({ sf: "s:1", doc: { id: "dock", c: [{ id: input, k: "editor", p: { text: "", cursor: 0 } }] } })}\x1b\\`);
-	assert.equal(draft.placed("N"), "N\n");
-	draft.read(frame(["text", input, "append", "hello"], ["set", input, { cursor: 5 }]));
-	assert.equal(draft.placed("N"), "\nN\n");
-	assert.equal(draft.placed("N", true), "\nN", "the user goes on writing");
-	draft.read(frame(["splice", input, 5, 0, "\nN\n"], ["set", input, { cursor: 8 }]));
-	assert.equal(draft.has("N"), true);
-	assert.equal(draft.placed("M"), "M\n");
-	draft.read(frame(["set", input, { cursor: 5 }]));
-	assert.equal(draft.placed("M"), "\nM");
-	draft.read(frame(["focus", "layer/settings/search"]));
-	assert.equal(draft.placed("M"), undefined, "another field has the keyboard");
-	draft.read(frame(["focus", input]));
-	assert.equal(draft.placed("M"), "\nM");
-	draft.read(frame(["del", "dock/composer/composer"]));
-	assert.equal(draft.placed("M"), undefined, "a question took the place of the box");
-	draft.read(frame(["add", "dock/composer/composer", "dock", null, { id: "dock/composer/composer", k: "col", c: [{ id: input, k: "editor", p: { text: "x" } }] }]));
-	assert.equal(draft.placed("M"), "\nM\n");
-});
-
-test("a note cannot press a key", () => {
-	assert.equal(noteLine("a\x1b[201~\rb\nc\u009bd"), "a [201~ b c d");
 });
 
 test("a path the agent wrote as an address is found, and a name that has a percent sign stays itself", async (t) => {

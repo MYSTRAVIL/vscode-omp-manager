@@ -2,8 +2,9 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as vscode from "vscode";
-import { Draft, EmbedNames, type EmbedTheme, EmbedServer, inPieces, MarkdownPictures, noteLine, WholeMessages } from "./embeds";
+import { EmbedNames, type EmbedTheme, EmbedServer, inPieces, MarkdownPictures, WholeMessages } from "./embeds";
 import type { SessionHost } from "./hosts";
+import { type Note, PendingNotes } from "./notes";
 import type { Pty, PtyOptions } from "./pty";
 import { restartGpuProcess } from "./gpuProcess";
 import { assetStamp, checkAsset, ensureTernAssets, removeOldVersions, TERN_ASSETS, TERN_HELLO, TERN_VERSION } from "./ternAssets";
@@ -17,8 +18,6 @@ import { TerminalModes } from "./ternModes";
 export const TERN_VIEW_TYPE = "omp.tern";
 // Batches pty output for this long before posting it, so a burst is one message.
 const OUTPUT_BATCH_MS = 4;
-// omp shows a note in its input box within this time, or did not take it: a question can have the keyboard.
-const NOTE_WAIT_MS = 2000;
 // How long close() waits for omp to exit after its pseudoterminal closed.
 const EXIT_WAIT_MS = 5000;
 // omp starts with the tab, beside the page, which takes from one second to over a minute to draw. It starts at
@@ -256,6 +255,10 @@ export interface TernLaunch {
 	title?: string;
 	/** Another tab opens over this one at once. */
 	covered?: boolean;
+	/** Where omp finds the notes the user made on embeds. */
+	notesFile: string;
+	/** Notes that waited in this session before the window closed. */
+	notes?: readonly Note[];
 }
 
 /** A session drawn by Tern's renderer in an editor tab. */
@@ -306,10 +309,8 @@ export class TernHost implements SessionHost, vscode.Disposable {
 	private readonly modes = new TerminalModes();
 	/** The embeds in omp's output, for the page to put frames on. */
 	private readonly embedNames = new EmbedNames();
-	/** The text in omp's input box. */
-	private readonly draft = new Draft();
-	/** One note of an embed at a time. */
-	private notes: Promise<unknown> = Promise.resolve();
+	/** The notes on embeds that wait for the user's next message. */
+	private readonly pending: PendingNotes;
 	private readonly pictures = new MarkdownPictures((src) => embedServer(this.ctx, this.log).picture(src, this.folder));
 	/** Output waits until the files of new embeds are measured: Tern takes a box's size only with the box. */
 	private measuring = false;
@@ -335,6 +336,8 @@ export class TernHost implements SessionHost, vscode.Disposable {
 	private readonly failure = new vscode.EventEmitter<void>();
 	/** Tern cannot draw the session; the tab says why and offers a terminal. */
 	readonly onDidFail = this.failure.event;
+	private readonly notesChange = new vscode.EventEmitter<void>();
+	readonly onDidChangeNotes = this.notesChange.event;
 
 	constructor(
 		private readonly ctx: vscode.ExtensionContext,
@@ -342,6 +345,14 @@ export class TernHost implements SessionHost, vscode.Disposable {
 		private readonly launch: TernLaunch,
 		private readonly log: vscode.LogOutputChannel,
 	) {
+		this.pending = new PendingNotes(
+			launch.notesFile,
+			() => {
+				this.postNotes();
+				this.notesChange.fire();
+			},
+			launch.notes,
+		);
 		// Not Promise.withResolvers: VS Code 1.90's extension host runs Node 20.
 		this.processId = new Promise((resolve) => (this.resolvePid = resolve));
 		this.size = ctx.globalState.get<{ cols: number; rows: number }>(SIZE_KEY) ?? FIRST_SIZE;
@@ -409,6 +420,26 @@ export class TernHost implements SessionHost, vscode.Disposable {
 html { scrollbar-color: auto; }
 html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: var(--vscode-editor-background); }
 #stage { position: fixed; inset: 0; }
+/* The bar of waiting notes has room of its own, so it covers neither the chat nor omp's input box. Its buttons stand on the
+   left: VS Code's notifications cover the right. */
+.noted #stage, .noted #embeds { bottom: 30px; }
+#notes { position: fixed; inset: auto 0 0; z-index: 2; box-sizing: border-box; height: 30px; display: flex; align-items: center; gap: 8px; padding: 0 8px;
+	font-family: var(--vscode-font-family); font-size: var(--vscode-font-size); color: var(--vscode-editorWidget-foreground); background: var(--vscode-editorWidget-background); border-top: 1px solid var(--vscode-editorWidget-border, transparent); }
+#notes[hidden], #notes [hidden] { display: none; }
+#notes button { flex: none; font: inherit; padding: 1px 8px; border: 1px solid transparent; border-radius: 2px; color: inherit; background: transparent; cursor: pointer; }
+#notes button:hover { background: var(--vscode-toolbar-hoverBackground); }
+#notes button:focus-visible, #notes input:focus { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
+#notes .toggle { flex: 0 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#notes .toggle::before { content: "▴"; display: inline-block; width: 1.3em; }
+#notes .toggle[aria-expanded="true"]::before { content: "▾"; }
+#notes .send { color: var(--vscode-button-foreground); background: var(--vscode-button-background); }
+#notes .send:hover { background: var(--vscode-button-hoverBackground); }
+#notes .send:disabled { opacity: 0.5; cursor: default; }
+#notes ul { position: absolute; inset: auto 0 100%; box-sizing: border-box; max-height: 50vh; overflow: auto; margin: 0; padding: 4px 8px; list-style: none; background: var(--vscode-editorWidget-background); border-top: 1px solid var(--vscode-editorWidget-border, transparent); box-shadow: 0 -4px 12px var(--vscode-widget-shadow, transparent); }
+#notes li { display: flex; align-items: center; gap: 8px; padding: 2px 0; }
+#notes li span { flex: 0 1 auto; max-width: 55%; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; direction: rtl; color: var(--vscode-descriptionForeground); }
+#notes li.pick span { flex: 1; max-width: none; text-align: left; color: inherit; }
+#notes input { flex: 1; min-width: 80px; font: inherit; padding: 2px 6px; border: 1px solid var(--vscode-input-border, transparent); border-radius: 2px; color: var(--vscode-input-foreground); background: var(--vscode-input-background); }
 canvas { display: block; width: 100%; height: 100%; outline: none; }
 /* Frames of embeds, placed by tern.js over the boxes Tern draws for them. */
 #embeds { position: fixed; inset: 0; overflow: clip; pointer-events: none; }
@@ -448,10 +479,20 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 <div id="stage"><canvas id="tern" tabindex="0"></canvas></div>
 <div id="embeds"></div>
 <div id="dock" hidden><span></span><button type="button" title="Stop and close" aria-label="Stop and close">✕</button></div>
+<section id="notes" aria-label="Notes for your next message" hidden><ul hidden></ul><button type="button" class="toggle" aria-expanded="false" title="Show, change or delete them"></button><button type="button" class="send" title="Send them without waiting for a message of yours">Send now</button></section>
 <div id="status" role="status"><div class="message"></div><div class="actions"><button type="button" class="restart">Restart VS Code's Graphics</button><button type="button" class="reopen">Reopen in VS Code Terminal</button></div></div>
 <script type="module" src="${script}"></script>
 </body>
 </html>`;
+	}
+
+	/** The notes on embeds that wait for the user's next message. */
+	get notes(): readonly Note[] {
+		return this.pending.list;
+	}
+
+	private postNotes(): void {
+		this.post({ type: "notes", notes: this.pending.list, state: this.pending.state });
 	}
 
 	private post(message: unknown): void {
@@ -483,6 +524,7 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 				// use to it, since omp sends its whole interface again to a Tern that does not know it.
 				this.remounting = this.proc !== undefined && (this.shown || this.missed);
 				this.post({ type: "embeds", addresses: this.embedNames.all() });
+				this.postNotes();
 				this.shown = true;
 				if (!this.remounting) this.flush();
 				else {
@@ -527,12 +569,21 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 			case "embed":
 				void this.embed(m.id, String(m.url), (m.theme ?? {}) as EmbedTheme);
 				break;
-			case "note": {
-				const line = noteLine(String(m.text));
-				const open = m.open === true;
-				this.notes = this.notes.then(async () => this.post({ type: "noted", id: m.id, open, ok: await this.note(line, open) }));
+			case "note":
+				this.pending.add(String(m.where), String(m.text));
 				break;
-			}
+			case "pick":
+				this.pending.pick(String(m.name), m.on === true);
+				break;
+			case "editNote":
+				this.pending.edit(Number(m.id), String(m.text));
+				break;
+			case "removeNote":
+				this.pending.remove(Number(m.id));
+				break;
+			case "sendNotes":
+				this.pending.send();
+				break;
 			case "openUrl":
 				if (typeof m.url === "string") void this.openLink(m.url);
 				break;
@@ -566,21 +617,6 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 		} catch (err) {
 			this.log.error(`[${this.launch.label}] cannot show ${url}: ${err}`);
 		}
-	}
-
-	/** Adds a note the user made on an embed to the text in omp's input box, or to the clipboard when omp does not take it. */
-	private async note(line: string, open: boolean): Promise<boolean> {
-		const text = this.draft.placed(line, open);
-		if (text !== undefined && this.proc && !this.procExited) {
-			this.proc.write(pasteLineBreaks(`\x1b[200~${text}\x1b[201~`));
-			for (const until = Date.now() + NOTE_WAIT_MS; Date.now() < until; ) {
-				await new Promise((resolve) => setTimeout(resolve, 30));
-				if (this.draft.has(line.trim())) return true;
-			}
-		}
-		this.log.warn(`[${this.launch.label}] omp's input box did not take a note; it is on the clipboard`);
-		await vscode.env.clipboard.writeText(line);
-		return false;
 	}
 
 	private async restartGraphics(): Promise<void> {
@@ -752,7 +788,6 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 		const { text, added } = this.embedNames.read(this.whole);
 		this.whole = "";
 		if (added.length) this.post({ type: "embeds", addresses: added });
-		this.draft.read(text);
 		this.post({ type: "output", data: this.encoder.encode(inPieces(this.pictures.read(text))) });
 	}
 
@@ -777,6 +812,7 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 		clearTimeout(this.startTimer);
 		this.disposed = true;
 		this.ready = false;
+		this.pending.dispose();
 		if (this.proc && !this.procExited) this.proc.kill();
 		this.resolvePid(undefined);
 		this.closed.fire();
@@ -785,6 +821,7 @@ canvas { display: block; width: 100%; height: 100%; outline: none; }
 		this.exit.dispose();
 		this.reopen.dispose();
 		this.failure.dispose();
+		this.notesChange.dispose();
 	}
 
 	/** The existing file a link without a scheme names, as written or with its `%XX` decoded. */

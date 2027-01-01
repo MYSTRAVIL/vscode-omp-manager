@@ -332,7 +332,7 @@ export interface Embed {
 	media: boolean;
 	/** Only sound, so a small frame is enough. */
 	sound: boolean;
-	/** A page of ours, which may add notes to the user's message. */
+	/** A page of ours, which may make notes for the user's next message. */
 	own: boolean;
 }
 
@@ -850,78 +850,6 @@ export class MarkdownPictures {
 		return out.join("\n");
 	}
 }
-
-/** The text in omp's input box and where its cursor is, from what omp tells Tern. Undefined while it shows none. */
-export class Draft {
-	private id: string | undefined;
-	/** Another field has the keyboard, such as the search in omp's settings. */
-	private busy = false;
-	private text = "";
-	private cursor = 0;
-
-	/** @param data whole messages of omp's output */
-	read(data: string): void {
-		if (!Draft.TELLS.test(data)) return;
-		for (const [, json] of data.matchAll(/\x1b_tsp;[a-z]+;([^\x1b]*)\x1b\\/g)) {
-			if (!Draft.TELLS.test(json)) continue;
-			let message: { ops?: unknown[][] };
-			try {
-				message = JSON.parse(json);
-			} catch {
-				continue;
-			}
-			if (!Array.isArray(message.ops)) this.find(message);
-			else for (const op of message.ops) this.apply(op);
-		}
-	}
-
-	private static readonly INPUT = "composer/line/input";
-	/** In messages that can matter; most of omp's output is none. */
-	private static readonly TELLS = /composer\/line\/input"|\["(?:del|focus)",/;
-
-	private find(node: unknown): void {
-		if (Array.isArray(node)) for (const child of node) this.find(child);
-		else if (node && typeof node === "object") {
-			const { id, k, p } = node as { id?: unknown; k?: unknown; p?: { text?: unknown; cursor?: unknown } };
-			if (k === "editor" && typeof id === "string" && id.endsWith(Draft.INPUT)) {
-				this.id = id;
-				this.text = typeof p?.text === "string" ? p.text : "";
-				this.cursor = typeof p?.cursor === "number" ? p.cursor : this.text.length;
-			} else for (const child of Object.values(node)) if (child && typeof child === "object") this.find(child);
-		}
-	}
-
-	private apply([op, id, ...rest]: unknown[]): void {
-		if (op === "add") return this.find(rest);
-		// None when omp only looks for keys; whether it takes the text then shows after.
-		if (op === "focus") this.busy = typeof id === "string" && !id.endsWith(Draft.INPUT);
-		if (this.id === undefined || typeof id !== "string") return;
-		if (op === "del" && (id === this.id || this.id.startsWith(`${id}/`))) this.id = undefined;
-		if (id !== this.id) return;
-		if (op === "text") this.text = (rest[0] === "append" ? this.text : "") + String(rest[1]);
-		else if (op === "splice") this.text = this.text.slice(0, Number(rest[0])) + String(rest[2]) + this.text.slice(Number(rest[0]) + Number(rest[1]));
-		else if (op === "set") {
-			const { text, cursor } = rest[0] as { text?: unknown; cursor?: unknown };
-			if (typeof text === "string") this.text = text;
-			if (typeof cursor === "number") this.cursor = cursor;
-		}
-	}
-
-	/** `line` with the breaks that keep it a line of its own at the cursor; undefined when omp's input box is away or another field has the keyboard. `open`: the user goes on writing on it. */
-	placed(line: string, open = false): string | undefined {
-		if (this.id === undefined || this.busy) return undefined;
-		const before = this.text.slice(0, this.cursor);
-		const after = this.text.slice(this.cursor);
-		return `${before && !before.endsWith("\n") ? "\n" : ""}${line}${open || after.startsWith("\n") ? "" : "\n"}`;
-	}
-
-	has(line: string): boolean {
-		return this.id !== undefined && this.text.includes(line);
-	}
-}
-
-/** What a page of ours noted, as one line without anything a terminal would obey. */
-export const noteLine = (text: string) => text.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]+/g, " ").slice(0, 2000);
 
 /** The last part of an address, for a caption. */
 function fileName(url: string): string {

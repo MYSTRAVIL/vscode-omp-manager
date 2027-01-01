@@ -146,6 +146,7 @@ for (const type of ["keydown", "keyup"]) {
 				override(e, "isComposing", true);
 				return;
 			}
+			if (e.target instanceof Node && notesBar.contains(e.target)) return;
 			// Tern's web build reads modifiers as on a Mac, so a PC's Ctrl arrives as Cmd and no Ctrl
 			// chord reaches omp. It reads the Windows key as Ctrl: report Ctrl as that. AltGr (Ctrl+Alt
 			// on Windows) types characters, Ctrl+V must stay Ctrl+V so the browser fires its paste, and
@@ -589,15 +590,110 @@ function enlarge(embed) {
 	showEmbeds();
 }
 
-/** The host took a note, or put it on the clipboard. @param {{ id: number, ok: boolean, open: boolean }} m */
-function noted(m) {
-	const embed = [...embeds.values()].find((e) => e.id === m.id);
-	embed?.frame.contentWindow?.postMessage({ omp: "noted", ok: m.ok }, "*");
-	// The user writes the rest of it in the input box.
-	if (!m.open || !m.ok) return;
-	if (big) enlarge(undefined);
-	canvas.focus();
+// ---- Notes ----
+
+// Notes and picks the user made on embeds wait in a bar under the chat until his next message takes them along. The
+// host keeps them (src/notes.ts); this page shows them.
+
+/** @typedef {{ id: number, kind: "note" | "pick", where: string, text: string }} Note */
+/** @type {Note[]} */
+let notes = [];
+const notesBar = /** @type {HTMLElement} */ (document.getElementById("notes"));
+const notesToggle = /** @type {HTMLButtonElement} */ (notesBar.querySelector(".toggle"));
+const notesSend = /** @type {HTMLButtonElement} */ (notesBar.querySelector(".send"));
+const notesList = /** @type {HTMLElement} */ (notesBar.querySelector("ul"));
+/** The row of each note in the list. @type {Map<number, HTMLElement>} */
+const noteRows = new Map();
+
+/** @param {boolean} open */
+function openNotes(open) {
+	notesList.hidden = !open;
+	notesToggle.ariaExpanded = String(open);
+}
+function leaveNotes() {
+	/** @type {HTMLElement | null} */ (document.activeElement)?.blur();
 	focus();
+}
+
+/** @param {Note} note */
+function noteRow(note) {
+	const row = document.createElement("li");
+	row.className = note.kind;
+	const where = document.createElement("span");
+	// The end of a long path says more than its start, so the style cuts it there, as in text from right to left. The marks
+	// keep the order of what it says.
+	where.textContent = `\u2066${note.kind === "pick" ? `Pick: ${note.where}` : note.where}\u2069`;
+	where.title = note.where;
+	const remove = document.createElement("button");
+	remove.type = "button";
+	remove.textContent = "✕";
+	remove.title = remove.ariaLabel = note.kind === "pick" ? "Take this pick back" : "Delete this note";
+	remove.addEventListener("click", () => post({ type: "removeNote", id: note.id }));
+	row.append(remove, where);
+	if (note.kind === "note") {
+		const field = document.createElement("input");
+		field.type = "text";
+		field.maxLength = 1500;
+		field.placeholder = "No text";
+		field.ariaLabel = `Note, ${note.where}`;
+		field.addEventListener("change", () => post({ type: "editNote", id: note.id, text: field.value }));
+		row.append(field);
+	}
+	return row;
+}
+
+/** Tells an embed which pictures are picked. @param {Embed} embed */
+const tellPicks = (embed) => embed.frame.contentWindow?.postMessage({ omp: "picks", names: notes.filter((n) => n.kind === "pick").map((n) => n.where) }, "*");
+
+/** The notes that wait, from the host. @param {{ notes: Note[], state: "waiting" | "sending" | "refused" }} m */
+function showNotes(m) {
+	notes = m.notes;
+	for (const [id, row] of noteRows) {
+		if (notes.some((n) => n.id === id)) continue;
+		row.remove();
+		noteRows.delete(id);
+	}
+	for (const note of notes) {
+		const row = noteRows.get(note.id) ?? noteRow(note);
+		if (!noteRows.has(note.id)) notesList.append(row);
+		noteRows.set(note.id, row);
+		const field = row.querySelector("input");
+		if (field && field !== document.activeElement) field.value = note.text;
+	}
+	const picks = notes.filter((n) => n.kind === "pick").length;
+	const count = (/** @type {number} */ n, /** @type {string} */ what) => (n ? [`${n} ${what}${n > 1 ? "s" : ""}`] : []);
+	const what = [...count(notes.length - picks, "note"), ...count(picks, "pick")].join(" and ");
+	notesToggle.textContent =
+		m.state === "sending" ? `Sending ${what}…` : m.state === "refused" ? `omp did not take ${what}. Send a message to take them along.` : `${what} ${notes.length > 1 ? "go" : "goes"} with your next message`;
+	notesSend.disabled = m.state === "sending";
+	const had = notesBar.contains(document.activeElement);
+	notesBar.hidden = !notes.length;
+	document.body.classList.toggle("noted", notes.length > 0);
+	if (!notes.length) {
+		openNotes(false);
+		if (had) leaveNotes();
+	}
+	for (const embed of embeds.values()) if (embed.own) tellPicks(embed);
+}
+
+notesToggle.addEventListener("click", () => openNotes(notesList.hidden === true));
+notesSend.addEventListener("click", () => {
+	post({ type: "sendNotes" });
+	openNotes(false);
+	leaveNotes();
+});
+notesBar.addEventListener("keydown", (e) => {
+	if (e.key === "Enter" && e.target instanceof HTMLInputElement) leaveNotes();
+	if (e.key === "Escape") {
+		openNotes(false);
+		leaveNotes();
+	}
+});
+// Its keys and clicks are not Tern's, and VS Code's wrapper would paste a second time.
+for (const type of ["keydown", "keyup", "beforeinput", "input", "copy", "cut", "paste", "pointerdown", "mousedown", "pointerup", "mouseup", "click", "wheel"]) {
+	notesBar.addEventListener(type, (e) => {
+		if (!toVsCode.has(e)) e.stopPropagation();
+	});
 }
 
 /** A message from a frame: one of our pages (media/embed/). @param {Embed} embed @param {any} m */
@@ -609,7 +705,11 @@ function fromEmbed(embed, m) {
 	} else if (m?.omp === "big" && embed.own) {
 		enlarge(embed === big ? undefined : embed);
 	} else if (m?.omp === "note" && embed.own) {
-		post({ type: "note", id: embed.id, text: String(m.text), open: m.open === true });
+		post({ type: "note", where: String(m.where), text: String(m.text) });
+	} else if (m?.omp === "pick" && embed.own) {
+		post({ type: "pick", name: String(m.name), on: m.on === true });
+	} else if (m?.omp === "picks" && embed.own) {
+		tellPicks(embed);
 	} else if (m?.omp === "wheel") {
 		if (embed === big) return;
 		const at = embed.frame.getBoundingClientRect();
@@ -758,8 +858,8 @@ window.addEventListener("message", (e) => {
 		case "embedServed":
 			embedServed(m);
 			break;
-		case "noted":
-			noted(m);
+		case "notes":
+			showNotes(m);
 			break;
 		case "theme":
 			surface?.setTheme(m.theme);

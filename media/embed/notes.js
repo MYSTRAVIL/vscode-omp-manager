@@ -1,6 +1,7 @@
 // @ts-check
 // Notes on what a page of ours shows, for player.js, compare.js and set.js: a Note button, a field for the text, and a
-// spot or area marked on the picture. A note becomes a line in omp's input box; the user sends it.
+// spot or area marked on the picture. A note waits in the bar under the chat (media/tern.js) and goes with
+// the user's next message.
 
 /** What the files are called in a note. @type {string[]} */
 const names = JSON.parse(document.body.dataset.names ?? "[]");
@@ -58,13 +59,10 @@ function tellUser(text, ms = 1800) {
 	flashing = setTimeout(() => (flash.hidden = true), ms);
 }
 
-/** Adds a line to the user's message. `open`: the user goes on with it there. @param {string} text @param {boolean} [open] */
-const addLine = (text, open = false) => parent.postMessage({ omp: "note", text, open }, "*");
 /** Whether the page fills the tab. */
 let isBig = false;
 window.addEventListener("message", (e) => {
 	if (e.source !== parent) return;
-	if (e.data?.omp === "noted") tellUser(e.data.ok ? "Added to your message" : "omp's input box is not free. Copied instead: paste it with Ctrl+V.", e.data.ok ? 1800 : 6000);
 	if (e.data?.omp === "big") {
 		isBig = e.data.on;
 		document.body.classList.toggle("big", isBig);
@@ -176,12 +174,12 @@ function takeNotes({ bar, where, at, hold }) {
 	form.addEventListener("submit", (e) => {
 		e.preventDefault();
 		const text = field.value.trim();
-		addLine(`${where(mark?.on)}${markText()}: ${text}`, !text);
-		if (!text) release = () => {};
+		parent.postMessage({ omp: "note", where: `${where(mark?.on)}${markText()}`, text }, "*");
 		close();
+		tellUser("Noted");
 	});
 	form.append(field);
-	const add = addButton(form, "Add", "Add it to your message (Enter). Without text, you write the rest in the message.", () => {});
+	const add = addButton(form, "Add", "Keep it for your next message (Enter)", () => {});
 	add.type = "submit";
 	addButton(form, "Cancel", "Cancel (Esc)", close);
 	form.addEventListener("keydown", (e) => {
@@ -191,7 +189,7 @@ function takeNotes({ bar, where, at, hold }) {
 		close();
 	});
 
-	addButton(bar, "Note", "Write a note on this into your message (N)", open);
+	addButton(bar, "Note", "Write a note on this for your next message (N)", open);
 	// There is nothing to see of a sound.
 	if (at) addButton(bar, "⤢", "Fill the tab (F), Esc to go back", enlarge).ariaLabel = "Fill the tab";
 	window.addEventListener("keydown", (e) => {
